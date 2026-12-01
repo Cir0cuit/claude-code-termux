@@ -64,7 +64,7 @@ cct_payload_sha() {
     adopt) echo 78a90c8c4b347cfbe1bc69d693514ca7d405753cc19ad5804bb006a567a3e404 ;;
     set-interp) echo 1bf1691ef4eb18360f3637a6c20daf8a30c7f4ff9ba3f77c3d157e4ba0fdaf5e ;;
     common.sh) echo b56e20a849c36695584925f27ebdc624814dac6519cbfdfc5a148221ba513a70 ;;
-    claude-termux) echo ed20b3545455ca9f7eb663e8f783d1be253091b9f2107fc75ad024ff318725b8 ;;
+    claude-termux) echo e97c164dd4271f1442ea558ada8bb2974e01a2919fd89d8d4f59454ef59f4bbf ;;
     *) return 1 ;;
   esac
 }
@@ -2968,7 +2968,8 @@ cmd_use() {
 # unpin: remove the pin; the newest version that waited is adopted (start-up check applies), as at any start.
 cmd_unpin() {
   local sel
-  if [ ! -e "$CCT_RT/.pinned" ]; then
+  # -L: a dangling symlink is a damaged marker too; adopt turns it back into a pin when a new version arrives (NEW-4)
+  if [ ! -e "$CCT_RT/.pinned" ] && [ ! -L "$CCT_RT/.pinned" ]; then
     cct_say 'not pinned'
     return 0
   fi

@@ -477,7 +477,8 @@ cmd_use() {
 # unpin: remove the pin; the newest version that waited is adopted (start-up check applies), as at any start.
 cmd_unpin() {
   local sel
-  if [ ! -e "$CCT_RT/.pinned" ]; then
+  # -L: a dangling symlink is a damaged marker too; adopt turns it back into a pin when a new version arrives (NEW-4)
+  if [ ! -e "$CCT_RT/.pinned" ] && [ ! -L "$CCT_RT/.pinned" ]; then
     cct_say 'not pinned'
     return 0
   fi

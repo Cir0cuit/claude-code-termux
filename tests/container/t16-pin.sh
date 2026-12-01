@@ -250,6 +250,16 @@ check_not "the marker is gone" test -e "$RT/.pinned"
 run_cap dir-start claude --version
 assert_eq "the next start is silent" "$SERR" ""
 check_not "and does not bring the pin back" test -e "$RT/.pinned"
+# a dangling symlink is a damaged marker as well: `unpin` answered "not pinned", and the marker stayed for adopt
+# to turn back into a pin when the next version arrived
+ln -s /nonexistent/pin "$RT/.pinned"
+run_cap link-unpin claude-termux unpin
+assert_rc "unpin with a dangling symlink as marker exits 0" 0
+assert_contains "unpin with a dangling symlink as marker: unpinned" "$SOUT" "claude-termux: unpinned; now using Claude Code $(selected)"
+check_not "the dangling marker is gone" test -L "$RT/.pinned"
+run_cap link-start claude --version
+assert_eq "the next start is silent (no marker to repair)" "$SERR" ""
+check_not "and no pin comes back" test -e "$RT/.pinned"
 
 # The installer's side of NEW-4. `install.sh --force` without a version downloads the head of the channel; a pin
 # stays in force then. With a marker that a power loss had emptied the installer took the device for unpinned:
