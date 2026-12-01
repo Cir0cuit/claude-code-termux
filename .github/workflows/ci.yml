@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      integration:
+        description: Also run the Docker integration suite (tests/run.sh)
+        type: boolean
+        default: false
+      tests:
+        description: Test ids for tests/run.sh, space separated (empty = the default set; T13 needs qemu)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: command -v shellcheck >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q shellcheck; }
+
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          # *.sh files plus extension-less files with a shell shebang (the installed scripts use a
+          # @TERMUX_PREFIX@ placeholder shebang, which shellcheck still recognises as bash)
+          mapfile -t files < <(
+            {
+              find src tools tests -type f -name '*.sh' -not -path 'tests/.out/*' -not -path 'tests/.cache/*'
+              find src tools tests -type f ! -name '*.*' -not -path 'tests/.out/*' -not -path 'tests/.cache/*' \
+                -exec sh -c 'head -n 1 "$1" | grep -qE "^#!.*/(env +)?(ba|da)?sh( |$)" && echo "$1"' _ {} \;
+            } | sort -u
+          )
+          printf '%s\n' "${files[@]}"
+          shellcheck -x "${files[@]}"
+
+      - name: install.sh is up to date with src/
+        run: bash tools/build.sh --check
+
+      - name: install.sh parses
+        run: bash -n install.sh
+
+  integration:
+    if: github.event_name == 'workflow_dispatch' && inputs.integration
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (aarch64 tests)
+        if: contains(inputs.tests, '13')
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: tests/run.sh
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: |
+          # shellcheck disable=SC2086 # TESTS is a space-separated list of test ids
+          bash tests/run.sh $TESTS
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: tests/.out/
+          if-no-files-found: ignore

@@ -1,0 +1,143 @@
+#!@TERMUX_PREFIX@/bin/bash
+# shellcheck disable=SC2239 # the installer replaces @TERMUX_PREFIX@ with the absolute Termux prefix
+# claude-code-termux set-interp: point an ELF's PT_INTERP at another dynamic loader.
+#
+#   set-interp FILE NEW_INTERP
+#
+# Only the PT_INTERP program header is changed (G3): NEW_INTERP + NUL is appended at the end of FILE and the
+# header's p_offset / p_filesz are redirected to it. The kernel reads the interpreter path from the file at
+# p_offset, so it does not have to lie inside a loaded segment; p_vaddr / p_memsz and all sections stay as they
+# are (`readelf -p .interp` keeps showing the old path; `readelf -l` shows the new one).
+#
+# ELF64 little-endian only (aarch64, x86_64). Idempotent. A tail slot written by an earlier run is reused.
+# Everything is validated before the first write, the header fields are written with a single write(2), and
+# the result is read back. Meant to be used on a private temp copy, never on a file someone may exec.
+#
+# Exit status: 0 done (or already set)   1 usage / file not writable   2 not a usable ELF64-LE file
+#              3 no PT_INTERP (static binary: nothing to rewrite)       4 I/O error or verification failed
+# Tools: od, dd, stat, truncate (coreutils) and bash's printf.
+
+set -u
+LC_ALL=C # ${#new} must count bytes
+export LC_ALL
+
+die() {
+  printf 'set-interp: %s\n' "$2" >&2
+  exit "$1"
+}
+
+[ $# -eq 2 ] || die 1 'usage: set-interp FILE NEW_INTERP'
+f=$1
+new=$2
+case $new in
+  /*) ;;
+  *) die 1 'NEW_INTERP must be an absolute path' ;;
+esac
+[ "${#new}" -lt 4096 ] || die 1 'NEW_INTERP is longer than PATH_MAX'
+if [ ! -f "$f" ] || [ ! -r "$f" ] || [ ! -w "$f" ]; then
+  die 1 "not a writable regular file: $f"
+fi
+
+B=()
+# bytes OFFSET COUNT: read COUNT bytes at OFFSET into B (decimal values); fails on a short read.
+bytes() {
+  local out
+  B=()
+  out=$(od -An -v -tu1 -j "$1" -N "$2" -- "$f" 2>/dev/null) || return 1
+  read -r -d '' -a B <<<"$out" || true
+  [ "${#B[@]}" -eq "$2" ]
+}
+# le INDEX NBYTES: little-endian unsigned integer from B, in REPLY.
+le() {
+  local i v=0
+  for ((i = $1 + $2 - 1; i >= $1; i--)); do
+    v=$(((v << 8) | B[i]))
+  done
+  REPLY=$v
+}
+
+size=$(stat -c %s -- "$f" 2>/dev/null) || die 4 "cannot stat $f"
+[ "$size" -ge 64 ] || die 2 'not an ELF file (too small)'
+bytes 0 64 || die 4 "cannot read $f"
+if [ "${B[0]}" != 127 ] || [ "${B[1]}" != 69 ] || [ "${B[2]}" != 76 ] || [ "${B[3]}" != 70 ]; then
+  die 2 'not an ELF file'
+fi
+if [ "${B[4]}" != 2 ] || [ "${B[5]}" != 1 ]; then
+  die 2 'not a 64-bit little-endian ELF file'
+fi
+le 32 8
+phoff=$REPLY
+le 54 2
+phentsize=$REPLY
+le 56 2
+phnum=$REPLY
+[ "$phnum" -gt 0 ] || die 3 'no program headers'
+[ "$phnum" -lt 65535 ] || die 2 'too many program headers (PN_XNUM is not supported)'
+[ "$phentsize" -eq 56 ] || die 2 "unexpected program header size $phentsize"
+if ((phoff < 64 || phoff > size || phnum * 56 > size - phoff)); then
+  die 2 'program header table lies outside the file'
+fi
+
+bytes "$phoff" $((phnum * 56)) || die 4 "cannot read the program headers of $f"
+base=-1
+for ((n = 0; n < phnum; n++)); do
+  le $((n * 56)) 4
+  if [ "$REPLY" -eq 3 ]; then # PT_INTERP
+    base=$((n * 56))
+    break
+  fi
+done
+[ "$base" -ge 0 ] || die 3 'no PT_INTERP program header (static binary)'
+
+le $((base + 8)) 8
+off=$REPLY
+le $((base + 32)) 8
+filesz=$REPLY
+if ((off <= 0 || filesz < 2 || filesz > 4096 || off > size || filesz > size - off)); then
+  die 2 'PT_INTERP points outside the file'
+fi
+# the two fields between p_offset and p_filesz are rewritten unchanged, so that one write covers both
+vaddr_paddr=("${B[@]:base+16:16}")
+
+{ cur=$(dd if="$f" bs=1 skip="$off" count=$((filesz - 1)) status=none); } 2>/dev/null || die 4 "cannot read $f"
+if [ "$cur" = "$new" ]; then
+  exit 0
+fi
+
+# ---- all checks passed: modify the file ----
+if ((off + filesz == size)); then
+  # the interpreter string is the last thing in the file: our own slot from an earlier run. Drop it.
+  truncate -s "$off" -- "$f" 2>/dev/null || die 4 "cannot truncate $f"
+  size=$off
+fi
+printf '%s\0' "$new" >> "$f" || die 4 "cannot append to $f (disk full?)"
+newsize=$(stat -c %s -- "$f" 2>/dev/null) || die 4 "cannot stat $f"
+[ "$newsize" -eq $((size + ${#new} + 1)) ] || die 4 "short write to $f (disk full?)"
+
+hex=''
+put_le64() {
+  local v=$1 i h
+  for ((i = 0; i < 8; i++)); do
+    printf -v h '\\x%02x' $(((v >> (8 * i)) & 255))
+    hex+=$h
+  done
+}
+put_le64 "$size" # p_offset: where the new string starts
+for v in "${vaddr_paddr[@]}"; do
+  printf -v h '\\x%02x' "$v"
+  hex+=$h
+done
+put_le64 $((${#new} + 1)) # p_filesz
+printf '%b' "$hex" |
+  dd of="$f" bs=32 seek=$((phoff + base + 8)) oflag=seek_bytes iflag=fullblock conv=notrunc status=none 2>/dev/null ||
+  die 4 "cannot write the program header of $f"
+
+# ---- read back ----
+bytes $((phoff + base)) 56 || die 4 "cannot re-read $f"
+le 8 8
+[ "$REPLY" -eq "$size" ] || die 4 'verification failed (p_offset)'
+le 32 8
+[ "$REPLY" -eq $((${#new} + 1)) ] || die 4 'verification failed (p_filesz)'
+{ cur=$(dd if="$f" bs=1 skip="$size" count="${#new}" status=none); } 2>/dev/null || die 4 "cannot re-read $f"
+[ "$cur" = "$new" ] || die 4 'verification failed (interpreter string)'
+exit 0

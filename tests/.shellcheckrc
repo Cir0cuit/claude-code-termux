@@ -1,0 +1,10 @@
+# shellcheck settings for the test suite (tests/**). Disabled checks and why:
+# SC1091 container scripts source /t/container/lib.sh (the in-container mount path), not resolvable on the host
+# SC2034 globals (OUT, C_LDSO, INSTALLED_IMAGE, MOCK_URL, ARCH...) are consumed by sourced files / other functions
+# SC2153 ARCH/KEEP are globals set by run.sh before the library functions run
+# SC2317 register() and test_* functions are invoked indirectly (by name from run.sh)
+# SC2088 "~/..." appears only inside human-readable assertion descriptions, never as a path
+# SC2016 single-quoted strings passed to `bash -c '...'` are expanded by that inner shell on purpose
+# SC2015 `A && B || C` is used only where C is the intended fallback of either A or B failing
+# SC2010,SC2045 `ls` of version directories whose entries are version numbers we control
+disable=SC1091,SC2034,SC2153,SC2317,SC2088,SC2016,SC2015,SC2010,SC2045

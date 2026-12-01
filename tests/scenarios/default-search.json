@@ -1,0 +1,171 @@
+{
+ "prompt": "default-mode search + child-env probe (claude-code-termux T04)",
+ "setup": [
+  "command -v git >/dev/null || (apt-get update >/dev/null 2>&1; apt-get install -y git >/dev/null 2>&1)",
+  "mkdir -p $HOME/bin sub",
+  "printf 'alpha\\nneedle-t8 line\\nomega\\n' > a.txt; echo 'needle-t8 again' > sub/b.md; echo plain > sub/c.txt",
+  "git init -q repo; git -C repo config user.email a@b; git -C repo config user.name a",
+  "printf '#!/bin/sh\\necho HOOK-RAN\\n' > repo/.git/hooks/pre-commit; chmod +x repo/.git/hooks/pre-commit",
+  "printf '#!/usr/bin/env bash\\necho \"hook-ran $0\" >> $HOME/hook.log; cat >/dev/null\\n' > $HOME/bin/myhook; chmod +x $HOME/bin/myhook",
+  "mkdir -p $HOME/.claude; printf '{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"%s/bin/myhook\"}]}]}}\\n' $HOME > $HOME/.claude/settings.json"
+ ],
+ "post": [
+  "echo '--- hook.log:'; cat $HOME/hook.log 2>&1 | head -5; echo '--- settings:'; cat $HOME/.claude/settings.json"
+ ],
+ "turns": [
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "type-search",
+    "input": {
+     "command": "echo \"grep:$(type -t grep) find:$(type -t find) rg:$(type -t rg)\"; type grep 2>&1 | sed -n '1,12p' | cut -c1-200",
+     "description": "type-search"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": [
+      "grep:function find:function rg:function"
+     ]
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "grep-default",
+    "input": {
+     "command": "grep -rn needle-t8 . | sort; echo grep-rc=${PIPESTATUS[0]}",
+     "description": "grep-default"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": [
+      "a.txt:2:needle-t8 line",
+      "grep-rc=0"
+     ]
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "find-default",
+    "input": {
+     "command": "find . -name '*.md' | sort; echo find-rc=${PIPESTATUS[0]}",
+     "description": "find-default"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": [
+      "./sub/b.md",
+      "find-rc=0"
+     ]
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "rg-default",
+    "input": {
+     "command": "rg -n needle-t8 . | sort; echo rg-rc=${PIPESTATUS[0]}",
+     "description": "rg-default"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": [
+      "a.txt:2:needle-t8 line",
+      "rg-rc=0"
+     ]
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Write",
+    "label": "write-env-script",
+    "input": {
+     "file_path": "/data/data/com.termux/files/home/e2e-work/hello.sh",
+     "content": "#!/usr/bin/env bash\necho shebang-env-ok $BASH_VERSION\n"
+    },
+    "expect": {
+     "is_error": false
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "run-env-script",
+    "input": {
+     "command": "chmod +x hello.sh && ./hello.sh",
+     "description": "run-env-script"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": [
+      "shebang-env-ok"
+     ]
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "binsh-and-env",
+    "input": {
+     "command": "printf '#!/bin/sh\\necho binsh-ok\\n' > h2.sh; chmod +x h2.sh; ./h2.sh; /usr/bin/env echo env-direct-ok; sh -c 'echo sh-c-ok'",
+     "description": "binsh-and-env"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": [
+      "binsh-ok",
+      "env-direct-ok",
+      "sh-c-ok"
+     ]
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "git-hook",
+    "input": {
+     "command": "cd repo && echo x > f && git add f && git commit -q -m t && echo commit-ok",
+     "description": "git-hook"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": [
+      "HOOK-RAN",
+      "commit-ok"
+     ]
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "nested-claude",
+    "input": {
+     "command": "echo LD_PRELOAD=$LD_PRELOAD; echo EXECPATH=$CLAUDE_CODE_EXECPATH; echo PATH=$PATH; command -v claude; claude --version; echo nested-rc=$?",
+     "description": "nested-claude"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": [
+      "nested-rc=0",
+      "(Claude Code)",
+      "preload/$LIB/libtermux-exec.so",
+      "/.local/bin"
+     ]
+    }
+   }
+  },
+  {
+   "text": "default search scenario done"
+  }
+ ],
+ "final_contains": "default search scenario done"
+}

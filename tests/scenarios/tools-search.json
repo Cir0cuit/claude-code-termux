@@ -1,0 +1,113 @@
+{
+ "prompt": "search tools (--tools ... Grep,Glob) (claude-code-termux T04)",
+ "setup": [
+  "mkdir -p sub",
+  "printf 'alpha\\nneedle-cct line\\nomega\\n' > a.txt",
+  "echo 'needle-cct again' > sub/b.md",
+  "echo plain > sub/c.txt"
+ ],
+ "turns": [
+  {
+   "tool_use": {
+    "name": "Grep",
+    "label": "grep-content",
+    "input": {
+     "pattern": "needle-cct",
+     "path": "/data/data/com.termux/files/home/e2e-work",
+     "output_mode": "content",
+     "-n": true
+    },
+    "expect": {
+     "contains": [
+      "a.txt",
+      "b.md"
+     ],
+     "is_error": false
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Grep",
+    "label": "grep-files",
+    "input": {
+     "pattern": "needle-cct",
+     "path": "/data/data/com.termux/files/home/e2e-work"
+    },
+    "expect": {
+     "contains": [
+      "a.txt"
+     ],
+     "is_error": false
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Glob",
+    "label": "glob-md",
+    "input": {
+     "pattern": "**/*.md",
+     "path": "/data/data/com.termux/files/home/e2e-work"
+    },
+    "expect": {
+     "contains": [
+      "b.md"
+     ],
+     "is_error": false
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Read",
+    "label": "read-a",
+    "input": {
+     "file_path": "/data/data/com.termux/files/home/e2e-work/a.txt"
+    },
+    "expect": {
+     "contains": [
+      "needle-cct line"
+     ],
+     "is_error": false
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Edit",
+    "label": "edit-a",
+    "input": {
+     "file_path": "/data/data/com.termux/files/home/e2e-work/a.txt",
+     "old_string": "needle-cct line",
+     "new_string": "edited-by-cct"
+    },
+    "expect": {
+     "is_error": false,
+     "contains": []
+    }
+   }
+  },
+  {
+   "tool_use": {
+    "name": "Bash",
+    "label": "verify-edit",
+    "input": {
+     "command": "cat a.txt; type rg 2>&1 | head -3; rg --version 2>&1 | head -1; rg -n needle-cct . 2>&1",
+     "description": "verify"
+    },
+    "expect": {
+     "contains": [
+      "edited-by-cct",
+      "ripgrep"
+     ],
+     "is_error": false
+    }
+   }
+  },
+  {
+   "text": "search scenario done"
+  }
+ ],
+ "final_contains": "search scenario done"
+}

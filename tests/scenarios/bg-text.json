@@ -1,0 +1,10 @@
+{
+ "prompt": "say hi",
+ "turns": [
+  {
+   "text": "Hello from the mock API (claude-code-termux T11)."
+  }
+ ],
+ "overflow_text": "Hello again from the mock API.",
+ "final_contains": "Hello"
+}

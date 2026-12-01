@@ -1,0 +1,503 @@
+#!@TERMUX_PREFIX@/bin/bash
+# shellcheck disable=SC2239 # the installer replaces @TERMUX_PREFIX@ with the absolute Termux prefix
+# shellcheck source-path=SCRIPTDIR/../libexec
+# claude-termux - management command of claude-code-termux.
+# The whole file is functions plus one call at the end, so `uninstall` and `self-update` may replace or remove
+# this very file while it runs.
+
+set -u
+CCT_LIBEXEC='@TERMUX_PREFIX@/libexec/claude-code-termux'
+CCT_TAG=claude-termux
+
+# shellcheck source=common.sh
+. "$CCT_LIBEXEC/common.sh" || {
+  echo "claude-termux: $CCT_LIBEXEC/common.sh is missing - re-run the claude-code-termux installer" >&2
+  exit 1
+}
+
+FAILS=0
+WARNS=0
+
+usage() {
+  cat << EOF
+claude-termux ${CCT_VERSION:-} - manage Claude Code on Termux (claude-code-termux)
+
+Usage: claude-termux <command>
+
+  status              versions, runtime and launcher health (default)
+  doctor              status plus active checks; exit status 1 if a check fails
+  repair              redo the runtime setup and launchers, then re-test failed versions
+  use VERSION         switch to a Claude Code version that is on this device
+  retry               re-run the start-up check for versions that failed it
+  prune               remove old versions that are no longer needed
+  self-update         update claude-code-termux itself (not Claude Code: use 'claude update')
+  uninstall [--purge] remove claude-code-termux (--purge: also Claude Code's downloaded versions)
+  version             print the claude-code-termux version
+  help                this text
+
+Claude Code itself is updated by Claude: 'claude update', or automatically in the background.
+EOF
+}
+
+mib() { echo "$((($1 + 524288) / 1048576)) MiB"; }
+fsize() { stat -c %s -- "$1" 2>/dev/null || echo 0; }
+bad_field() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
+
+# stub_state PATH -> ours | missing | symlink | foreign
+stub_state() {
+  if [ -L "$1" ]; then
+    echo symlink
+  elif [ ! -e "$1" ]; then
+    echo missing
+  elif cct_is_our_stub "$1" && [ -x "$1" ]; then
+    echo ours
+  else
+    echo foreign
+  fi
+}
+
+cmd_status() {
+  local f v sel raw='' line pv state
+  local -A seen=()
+  cct_read_selected
+  sel=$CCT_SEL
+  if [ -r "$CCT_RT/.selected" ]; then
+    IFS= read -r raw < "$CCT_RT/.selected" || true
+  fi
+
+  echo "claude-code-termux ${CCT_VERSION:-unknown}"
+  if [ -n "$sel" ]; then
+    echo "Claude Code: $sel"
+  elif [ -n "$raw" ]; then
+    echo "Claude Code: none runnable (selection '$raw' is broken - run: claude-termux repair)"
+  else
+    echo 'Claude Code: not installed'
+  fi
+
+  echo 'Versions:'
+  for f in "$CCT_VERS"/[0-9]* "$CCT_RT"/[0-9]*; do
+    v=${f##*/}
+    v=${v%.bad}
+    case $v in *.tmp.*) continue ;; esac
+    cct_is_version "$v" || continue
+    [ -e "$f" ] || continue
+    [ -z "${seen[$v]:-}" ] || continue
+    seen[$v]=1
+    line="  $v"
+    [ "$v" != "$sel" ] || line+=' (selected)'
+    if [ -f "$CCT_VERS/$v" ]; then
+      line+=", pristine $(mib "$(fsize "$CCT_VERS/$v")")"
+    fi
+    if [ -f "$CCT_RT/$v" ]; then
+      line+=", runnable $(mib "$(fsize "$CCT_RT/$v")")"
+    fi
+    if [ -f "$CCT_RT/$v.bad" ]; then
+      line+=", FAILED the start-up check: $(bad_field "$CCT_RT/$v.bad" reason) [$(bad_field "$CCT_RT/$v.bad" date)]"
+    elif [ ! -f "$CCT_RT/$v" ]; then
+      line+=', not adopted yet'
+    fi
+    echo "$line"
+  done
+  [ "${#seen[@]}" -gt 0 ] || echo '  (none)'
+
+  echo 'Runtime:'
+  line='  packages:'
+  for v in glibc termux-exec-glibc termux-exec; do
+    pv=$(cct_pkg_version "$v")
+    line+=" $v ${pv:-MISSING},"
+  done
+  echo "${line%,}"
+  if [ -x "$CCT_LDSO" ]; then
+    echo "  loader: $CCT_LDSO"
+  else
+    echo "  loader: $CCT_LDSO MISSING"
+  fi
+  if cct_preload_ok; then
+    echo "  preload: ok ($CCT_PRELOAD)"
+  else
+    echo '  preload: BROKEN (run: claude-termux repair)'
+  fi
+
+  echo 'Launchers:'
+  for f in "$CCT_PREFIX/bin/claude" "$HOME/.local/bin/claude"; do
+    state=$(stub_state "$f")
+    case $state in
+      ours) echo "  $f: ok" ;;
+      missing) echo "  $f: MISSING" ;;
+      symlink) echo "  $f: a symlink, not the claude-code-termux launcher" ;;
+      *) echo "  $f: not the claude-code-termux launcher" ;;
+    esac
+  done
+}
+
+ok() { printf '  ok    %s\n' "$*"; }
+note() { printf '  note  %s\n' "$*"; }
+warn() {
+  WARNS=$((WARNS + 1))
+  printf '  WARN  %s\n' "$1"
+  [ -z "${2:-}" ] || printf '        fix: %s\n' "$2"
+}
+fail() {
+  FAILS=$((FAILS + 1))
+  printf '  FAIL  %s\n' "$1"
+  [ -z "${2:-}" ] || printf '        fix: %s\n' "$2"
+}
+
+cmd_doctor() {
+  local sel f v state out rc free sdk
+  local -a pre=()
+  cmd_status
+  echo 'Checks:'
+  cct_read_selected
+  sel=$CCT_SEL
+
+  # --- platform
+  if cct_is_play_build; then
+    fail 'this is the Google-Play build of Termux: no glibc packages and exec restrictions' \
+      'install Termux from F-Droid or GitHub instead'
+  else
+    ok 'Termux build: not the Google-Play build'
+  fi
+  if [ "$CCT_ARCH" = x86_64 ]; then
+    note 'x86_64 Android: Termux glibc is usually blocked by seccomp there (the loader test below decides)'
+  fi
+
+  # --- glibc runtime
+  if [ ! -x "$CCT_LDSO" ]; then
+    fail "Termux glibc is missing ($CCT_LDSO)" 'claude-termux repair'
+  elif cct_loader_test; then
+    ok "glibc loader runs (${CCT_LOADER_OUT%%$'\n'*})"
+  else
+    fail "glibc loader does not run ($(cct_status_name "$CCT_LOADER_RC")): $(cct_explain_status "$CCT_LOADER_RC")"
+  fi
+  if [ -e "$CCT_GLIBC/lib/libtermux-exec.so" ]; then
+    ok 'termux-exec-glibc is installed'
+  else
+    fail 'termux-exec-glibc is missing' 'claude-termux repair'
+  fi
+
+  # --- preload and glue
+  if cct_preload_ok; then
+    ok 'dual-libc preload links are valid'
+  else
+    fail 'preload links are broken: scripts with #!/usr/bin/env or /bin/sh will fail inside Claude' \
+      'claude-termux repair'
+  fi
+  for f in etc/resolv.conf etc/hosts bin/sh bin/bash bin/env; do
+    if [ -e "$CCT_GLIBC/$f" ]; then
+      continue
+    fi
+    case $f in
+      etc/hosts) warn "$CCT_GLIBC/$f is missing (localhost may not resolve)" 'claude-termux repair' ;;
+      *) fail "$CCT_GLIBC/$f is missing or dangling" 'claude-termux repair' ;;
+    esac
+  done
+  if [ -e "$CCT_GLIBC/etc/resolv.conf" ] && [ -e "$CCT_GLIBC/bin/sh" ] && [ -e "$CCT_GLIBC/bin/env" ]; then
+    ok "glibc glue links are in place ($CCT_GLIBC/etc, $CCT_GLIBC/bin)"
+  fi
+
+  # --- DNS through glibc (uses $PREFIX/etc/resolv.conf, not Android's resolver)
+  if [ -x "$CCT_GLIBC/bin/getent" ]; then
+    rc=0
+    # G6: a bionic preload must never reach a glibc program
+    out=$(env -u LD_PRELOAD timeout -s KILL 20 "$CCT_GLIBC/bin/getent" hosts api.anthropic.com 2>&1 < /dev/null) || rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+      ok 'DNS through Termux glibc works (api.anthropic.com)'
+    else
+      warn 'cannot resolve api.anthropic.com through Termux glibc' \
+        "check the network; glibc uses the nameservers in $CCT_PREFIX/etc/resolv.conf (8.8.8.8 by default), which some networks block - put a reachable nameserver there"
+    fi
+  fi
+
+  # --- launchers
+  state=$(stub_state "$CCT_PREFIX/bin/claude")
+  case $state in
+    ours) ok "$CCT_PREFIX/bin/claude is the claude-code-termux launcher" ;;
+    missing) fail "$CCT_PREFIX/bin/claude is missing" 'claude-termux repair' ;;
+    *) fail "$CCT_PREFIX/bin/claude is not the claude-code-termux launcher" 're-run the claude-code-termux installer' ;;
+  esac
+  state=$(stub_state "$HOME/.local/bin/claude")
+  case $state in
+    ours) ok "$HOME/.local/bin/claude is the claude-code-termux launcher" ;;
+    missing | symlink) warn "$HOME/.local/bin/claude is $state (repaired automatically on the next start of claude)" 'claude-termux repair' ;;
+    *) warn "$HOME/.local/bin/claude is a foreign file: Claude's background features start that file" 're-run the claude-code-termux installer' ;;
+  esac
+  out=$(command -v claude 2>/dev/null) || out=''
+  if [ -n "$out" ] && [ "$out" != "$CCT_PREFIX/bin/claude" ] && [ "$out" != "$HOME/.local/bin/claude" ]; then
+    warn "'claude' on your PATH is $out, not the claude-code-termux launcher"
+  fi
+  if [ -d "$CCT_PREFIX/lib/node_modules/@anthropic-ai/claude-code" ]; then
+    warn 'an npm installation of Claude Code is still present' 'npm uninstall -g @anthropic-ai/claude-code'
+  fi
+
+  # --- Claude Code itself
+  if [ -z "$sel" ]; then
+    fail 'no runnable Claude Code version is selected' 'claude-termux repair   (or re-run the installer)'
+  else
+    rc=0
+    out=$(timeout -s KILL 120 "$CCT_PREFIX/bin/claude" --version 2>&1 < /dev/null) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      ok "claude --version: ${out%%$'\n'*}"
+    else
+      fail "claude --version failed ($(cct_status_name "$rc")): ${out%%$'\n'*}" 'claude-termux repair'
+    fi
+    # multicall self-exec as the Bash tool's grep/find/rg functions do it (F2-F4)
+    rc=0
+    if cct_preload_ok; then
+      pre=(env "LD_PRELOAD=$CCT_PRELOAD")
+    else
+      pre=(env -u LD_PRELOAD)
+    fi
+    # shellcheck disable=SC2016 # $1 belongs to the inner bash
+    out=$("${pre[@]}" timeout -s KILL 60 "$CCT_PREFIX/bin/bash" -c 'exec -a rg "$1" --version' bash "$CCT_RT/$sel" 2>&1 < /dev/null) || rc=$?
+    case $out in
+      ripgrep*) ok "embedded search tool runs (${out%%$'\n'*})" ;;
+      *)
+        if [ "$rc" -ge 126 ]; then
+          fail "embedded search tool (exec -a rg) crashed ($(cct_status_name "$rc")): grep/find/rg inside Claude will fail" 'claude-termux repair'
+        else
+          warn "embedded search tool (exec -a rg) answered unexpectedly: ${out%%$'\n'*}"
+        fi
+        ;;
+    esac
+  fi
+  for f in "$CCT_RT"/*.bad; do
+    [ -f "$f" ] || continue
+    v=${f##*/}
+    warn "Claude Code ${v%.bad} failed the start-up check: $(bad_field "$f" reason)" \
+      'claude-termux retry   (after updating: claude-termux self-update)'
+  done
+
+  # --- environment of this shell
+  if [ -z "${TERMUX_VERSION:-}" ]; then
+    note 'TERMUX_VERSION is not set (shell not started by the Termux app); the launcher sets a fallback'
+  else
+    ok "TERMUX_VERSION=$TERMUX_VERSION"
+  fi
+  case ${LD_PRELOAD:-} in
+    '') note 'LD_PRELOAD is not set in this shell (termux-exec inactive here); claude sets its own preload' ;;
+    *) ok "LD_PRELOAD=$LD_PRELOAD" ;;
+  esac
+  free=$(cct_free_kb "$HOME") || free=''
+  if [ -n "$free" ]; then
+    if [ "$free" -lt 1048576 ]; then
+      warn "low free space: $((free / 1024)) MiB (a Claude Code update needs about 1 GiB)" 'free some storage; claude-termux prune'
+    else
+      ok "free space: $((free / 1024)) MiB"
+    fi
+  fi
+  sdk=''
+  if [ -x /system/bin/getprop ]; then
+    sdk=$(env -u LD_PRELOAD -u LD_LIBRARY_PATH /system/bin/getprop ro.build.version.sdk 2>/dev/null) || sdk=''
+  fi
+  case $sdk in
+    '' | *[!0-9]*) ;;
+    *)
+      if [ "$sdk" -ge 31 ]; then
+        note "Android 12+ (API $sdk): the phantom-process killer may kill Claude's child processes (signal 9) when many run; see the Termux wiki on 'phantom processes' to disable it"
+      fi
+      ;;
+  esac
+
+  echo "Result: $FAILS failed, $WARNS warning(s)"
+  [ "$FAILS" -eq 0 ]
+}
+
+# Redo runtime packages (only if files are missing), glue, config, launchers; then re-test failed versions.
+cmd_repair() {
+  local rc=0 sel f state
+  CCT_LOG=${TMPDIR:-$CCT_PREFIX/tmp}/$CCT_LOG_NAME
+  : > "$CCT_LOG" 2>/dev/null || CCT_LOG=/dev/null
+
+  cct_detect_arch
+  if ! cct_arch_config; then
+    cct_err "unsupported architecture: $CCT_ARCH"
+    return 1
+  fi
+  CCT_USER=$(id -un 2>/dev/null) || CCT_USER=${USER:-}
+  if [ -r "$CCT_LIBEXEC/VERSION" ]; then
+    IFS= read -r CCT_VERSION < "$CCT_LIBEXEC/VERSION" || true
+  fi
+
+  if ! cct_runtime_present; then
+    cct_say 'Termux glibc runtime is missing; installing it...'
+    if ! cct_install_deps || ! cct_runtime_present; then
+      [ "$CCT_LOG" = /dev/null ] || tail -n 20 -- "$CCT_LOG" >&2
+      cct_err 'could not install the Termux glibc runtime (packages: glibc-repo, glibc, termux-exec-glibc)'
+      return 1
+    fi
+  fi
+  if cct_glue; then
+    cct_say 'runtime glue: ok'
+  else
+    rc=1
+    cct_warn 'runtime glue is incomplete (see: claude-termux doctor)'
+  fi
+  if cct_write_config; then
+    cct_say 'configuration: ok'
+  else
+    rc=1
+    cct_warn "cannot write $CCT_LIBEXEC/config"
+  fi
+
+  f=$CCT_PREFIX/bin/claude
+  state=$(stub_state "$f")
+  case $state in
+    ours | missing)
+      if cct_install_stub "$f"; then
+        cct_say "launcher $f: ok"
+      else
+        rc=1
+        cct_warn "cannot write $f"
+      fi
+      ;;
+    *)
+      # our stub that lost its mode is repaired; anything foreign (e.g. npm's symlink) is the installer's job,
+      # which keeps a backup
+      if cct_is_our_stub "$f" && cct_install_stub "$f"; then
+        cct_say "launcher $f: repaired"
+      else
+        rc=1
+        cct_warn "$f is not the claude-code-termux launcher; re-run the installer to replace it"
+      fi
+      ;;
+  esac
+  state=0
+  cct_heal_home_stub || state=$?
+  case $state in
+    0) cct_say "launcher $HOME/.local/bin/claude: ok" ;;
+    2) cct_warn "$HOME/.local/bin/claude is a foreign file and was left alone; re-run the installer to replace it" ;;
+    *)
+      rc=1
+      cct_warn "cannot write $HOME/.local/bin/claude"
+      ;;
+  esac
+  cct_symlink ../libexec/claude-code-termux/claude-termux "$CCT_PREFIX/bin/claude-termux" || true
+
+  if cct_loader_test; then
+    cct_say 'glibc loader: ok'
+  else
+    cct_err "the glibc loader does not run ($(cct_status_name "$CCT_LOADER_RC")): $(cct_explain_status "$CCT_LOADER_RC")"
+    return 1
+  fi
+
+  if sel=$("$CCT_LIBEXEC/adopt" --retry) && [ -n "$sel" ]; then
+    cct_say "Claude Code $sel is ready."
+  else
+    rc=1
+    cct_warn 'no runnable Claude Code version; install one by re-running the claude-code-termux installer'
+  fi
+  return "$rc"
+}
+
+cmd_use() {
+  local v=${1:-} sel
+  local -a extra=()
+  [ "${2:-}" != --force ] || extra=(--force)
+  if [ -z "$v" ]; then
+    cct_err 'usage: claude-termux use VERSION [--force]'
+    return 2
+  fi
+  if sel=$("$CCT_LIBEXEC/adopt" --select "$v" "${extra[@]}") && [ -n "$sel" ]; then
+    cct_say "now using Claude Code $sel (until Claude's updater installs a newer version)"
+    return 0
+  fi
+  return 1
+}
+
+cmd_retry() {
+  local sel
+  if sel=$("$CCT_LIBEXEC/adopt" --retry) && [ -n "$sel" ]; then
+    cct_say "using Claude Code $sel"
+    return 0
+  fi
+  return 1
+}
+
+cmd_prune() {
+  "$CCT_LIBEXEC/adopt" --prune || return 1
+  cct_say 'pruned.'
+}
+
+# Download the current installer and let it replace our files (--wrapper-only: Claude Code is not touched).
+cmd_self_update() {
+  local url=${CLAUDE_TERMUX_INSTALLER_URL:-https://raw.githubusercontent.com/Cir0cuit/claude-code-termux/main/install.sh}
+  local tmp first new rc=0
+  tmp=$(mktemp "${TMPDIR:-$CCT_PREFIX/tmp}/claude-code-termux-installer.XXXXXX") || {
+    cct_err 'cannot create a temporary file'
+    return 1
+  }
+  cct_say "downloading $url"
+  if ! curl --fail --silent --show-error --location --retry 3 --retry-delay 2 --connect-timeout 30 \
+    -o "$tmp" "$url" < /dev/null; then
+    rm -f -- "$tmp"
+    cct_err 'download failed; claude-code-termux was not changed'
+    return 1
+  fi
+  # sanity: a bash script, ours, complete
+  IFS= read -r first < "$tmp" || true
+  case $first in
+    '#!'*bash*) ;;
+    *) first='' ;;
+  esac
+  if [ -z "$first" ] || ! grep -qF -- "$CCT_INSTALLER_MARKER" "$tmp" || ! bash -n "$tmp" 2>/dev/null; then
+    rm -f -- "$tmp"
+    cct_err 'the downloaded file is not a valid claude-code-termux installer; nothing was changed'
+    return 1
+  fi
+  new=$(sed -n "s/^CCT_VERSION='\(.*\)'\$/\1/p" "$tmp" | head -n 1)
+  cct_say "installing claude-code-termux ${new:-?} (was ${CCT_VERSION:-?})"
+  bash "$tmp" --wrapper-only < /dev/null || rc=$?
+  rm -f -- "$tmp"
+  return "$rc"
+}
+
+cmd_uninstall() {
+  local purge=0
+  case ${1:-} in
+    '') ;;
+    --purge) purge=1 ;;
+    *)
+      cct_err 'usage: claude-termux uninstall [--purge]'
+      return 2
+      ;;
+  esac
+  cct_uninstall "$purge"
+}
+
+main() {
+  local cmd=${1:-status}
+  [ $# -eq 0 ] || shift
+  case $cmd in
+    help | -h | --help)
+      cct_load_config > /dev/null 2>&1 || true
+      usage
+      return 0
+      ;;
+  esac
+  cct_load_config || return 1
+  cct_paths
+  if [ -z "${HOME:-}" ]; then
+    cct_err 'HOME is not set'
+    return 1
+  fi
+  case $cmd in
+    status) cmd_status ;;
+    doctor) cmd_doctor ;;
+    repair) cmd_repair ;;
+    use) cmd_use "$@" ;;
+    retry) cmd_retry ;;
+    prune) cmd_prune ;;
+    self-update) cmd_self_update ;;
+    uninstall) cmd_uninstall "$@" ;;
+    version | --version | -V) echo "claude-code-termux ${CCT_VERSION:-unknown}" ;;
+    *)
+      cct_err "unknown command: $cmd"
+      usage >&2
+      return 2
+      ;;
+  esac
+}
+
+main "$@"
+exit $?

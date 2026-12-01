@@ -1,0 +1,745 @@
+#!@TERMUX_PREFIX@/bin/bash
+# shellcheck disable=SC2239 # the installer replaces @TERMUX_PREFIX@ with the absolute Termux prefix
+# shellcheck source-path=SCRIPTDIR
+# claude-code-termux adopt: make a version written by Claude's updater runnable on Termux, then switch to it.
+#
+#   adopt --launch            (launcher slow path) adopt what is pending, print the version to run
+#   adopt --select VER [--force]   select an on-disk version (gate applies unless --force)
+#   adopt --retry             forget failed start-up checks, verify the current copy, then as --launch
+#   adopt --prune             remove old versions that are no longer needed
+#   adopt --heal              repair runtime glue and ~/.local/bin/claude
+#
+# stdout carries ONLY the selected version (--launch / --select / --retry); everything else goes to stderr.
+# Progress lines appear only when stderr is a terminal; warnings and errors always.
+#
+# Layout (VERS = ${XDG_DATA_HOME:-~/.local/share}/claude/versions, RT = VERS/termux):
+#   VERS/<ver>        pristine official binary, owned by Claude's updater - never modified (DC3)
+#   RT/<ver>          runnable copy (PT_INTERP rewritten); exists only after passing the start-up check
+#   RT/.selected      selected version; mtime = mtime of the pristine file it was made from
+#   RT/<ver>.bad      start-up check failed; mtime = mtime of the pristine file that failed
+#   RT/.lock/pid      adoption lock        RT/.<name>.tmp.<pid>   in-flight files of process <pid>
+
+set -u
+CCT_LIBEXEC='@TERMUX_PREFIX@/libexec/claude-code-termux'
+CCT_TAG=claude
+
+# shellcheck source=common.sh
+. "$CCT_LIBEXEC/common.sh" || {
+  echo "claude: $CCT_LIBEXEC/common.sh is missing - re-run the claude-code-termux installer" >&2
+  exit 1
+}
+cct_load_config || exit 1
+cct_paths
+VERS=$CCT_VERS
+RT=$CCT_RT
+
+exec 3>&1 1>&2 # fd 3 = the caller's stdout (result only); our own stdout joins stderr
+
+LOCK_HELD=0
+TMP_FILE=''
+GATE_DIR=''
+GATE_ENV=()
+GATE_REASON=''
+GATE_STATUS=''
+LAST_FAIL_STATUS=''
+CANDS=()
+
+emit() { printf '%s\n' "$1" >&3; }
+progress() { [ ! -t 2 ] || printf 'claude: %s\n' "$*" >&2; }
+
+cleanup() {
+  [ -z "$TMP_FILE" ] || rm -f -- "$TMP_FILE"
+  [ -z "$GATE_DIR" ] || rm -rf -- "$GATE_DIR"
+  lock_release
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---------------------------------------------------------------------------------------------------------
+# lock: mkdir RT/.lock + RT/.lock/pid
+#
+# The lock only prevents duplicate 400 MB copies. Correctness never depends on it: every step is a rename of
+# a complete file, so two adopters that slip in together (lock stolen in a race) still end in a valid state.
+
+lock_holder() {
+  REPLY=''
+  if [ -r "$RT/.lock/pid" ]; then
+    IFS= read -r REPLY < "$RT/.lock/pid" || true
+  fi
+  case $REPLY in '' | *[!0-9]*) REPLY='' ;; esac
+}
+
+# True if PID is a live adopt process (a recycled pid that now is something else does not hold the lock).
+holder_alive() {
+  local cmd=''
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -r "/proc/$1/cmdline" ]; then
+    cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || cmd=''
+    case $cmd in
+      '' | *'/claude-code-termux/adopt '*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+lock_release() {
+  [ "$LOCK_HELD" = 1 ] || return 0
+  LOCK_HELD=0
+  lock_holder
+  [ "$REPLY" != "$$" ] || rm -rf -- "$RT/.lock"
+}
+
+# lock_acquire wait|nowait -> 0 acquired, 1 held by a live adopt (nowait only), 2 gave up after 600 s,
+#                             3 the lock directory cannot be created at all
+lock_acquire() {
+  local mode=$1 tries=0 pid age now
+  while :; do
+    if mkdir -- "$RT/.lock" 2>/dev/null; then
+      printf '%s\n' "$$" > "$RT/.lock/pid" 2>/dev/null || true
+      LOCK_HELD=1
+      return 0
+    fi
+    [ -d "$RT/.lock" ] || return 3
+    lock_holder
+    pid=$REPLY
+    if [ -n "$pid" ] && holder_alive "$pid"; then
+      [ "$mode" != nowait ] || return 1
+    else
+      # dead holder, or no pid yet: the owner is between mkdir and writing it - or died right there
+      age=0
+      if [ -z "$pid" ]; then
+        printf -v now '%(%s)T' -1
+        age=$(stat -c %Y -- "$RT/.lock" 2>/dev/null) || age=$now
+        age=$((now - age))
+      fi
+      if [ -n "$pid" ] || [ "$age" -gt 10 ]; then
+        # steal: the rename is atomic, so only one stealer gets the stale directory
+        if mv -T -- "$RT/.lock" "$RT/.lock.stale.$$" 2>/dev/null; then
+          rm -rf -- "$RT/.lock.stale.$$"
+        fi
+        continue
+      fi
+    fi
+    [ "$tries" -lt 3000 ] || return 2 # 600 s
+    tries=$((tries + 1))
+    sleep 0.2
+  done
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# candidates
+
+runnable() { [ -f "$RT/$1" ] && [ -x "$RT/$1" ]; }
+
+# A pristine version file: regular (never a symlink), non-empty, executable, version-named, not in flight.
+is_candidate() {
+  local f="$VERS/$1"
+  case $1 in *.tmp.*) return 1 ;; esac
+  cct_is_version "$1" && [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] && [ -x "$f" ]
+}
+
+# The marker is current as long as the pristine file has not been replaced since the check failed.
+has_current_bad() { [ -e "$RT/$1.bad" ] && ! [ "$VERS/$1" -nt "$RT/$1.bad" ]; }
+
+# list_candidates all|pending -> CANDS, newest mtime first, known-bad ones skipped.
+# "pending" = newer than .selected, the same test that sends the launcher into the slow path.
+list_candidates() {
+  local which=$1 f v i
+  CANDS=()
+  for f in "$VERS"/[0-9]*; do
+    v=${f##*/}
+    is_candidate "$v" || continue
+    ! has_current_bad "$v" || continue
+    if [ "$which" = pending ]; then
+      [ "$f" -nt "$RT/.selected" ] || continue
+    fi
+    # insertion sort with the launcher's own comparison; there are only a handful of entries
+    i=${#CANDS[@]}
+    while [ "$i" -gt 0 ] && [ "$f" -nt "$VERS/${CANDS[i - 1]}" ]; do
+      CANDS[i]=${CANDS[i - 1]}
+      i=$((i - 1))
+    done
+    CANDS[i]=$v
+  done
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# start-up check ("gate")
+
+# Runs the command under `env -i` with GATE_ENV and a hard timeout. Output goes to a file, not a pipe, so a
+# child that keeps the descriptor open cannot hang us. Sets GR_RC, GR_OUT, GR_SECS.
+gate_run() {
+  local t=$1 started=$SECONDS
+  shift
+  GR_RC=0
+  # the braces keep bash's own "Segmentation fault ..." job message out of the user's terminal
+  { env -i "${GATE_ENV[@]}" timeout -s KILL "$t" "$@" > "$GATE_DIR/out" 2>&1 < /dev/null; } 2>/dev/null || GR_RC=$?
+  GR_SECS=$((SECONDS - started))
+  { GR_OUT=$(head -c 4096 -- "$GATE_DIR/out" | tr -d '\0'); } 2>/dev/null || GR_OUT=''
+}
+
+# One retry when the process got SIGKILL before the timeout: that is Android's low-memory or phantom-process
+# killer, not the binary, and a false FAIL would block the update.
+gate_step() {
+  local t=$1
+  gate_run "$@"
+  if [ "$GR_RC" -eq 137 ] && [ "$GR_SECS" -lt "$t" ]; then
+    sleep 1
+    gate_run "$@"
+  fi
+}
+
+# HUP / INT / QUIT / TERM come from outside (terminal closed, Ctrl-C, kill): the check was interrupted, the
+# binary did not crash.
+interrupted() {
+  case $1 in 129 | 130 | 131 | 143) return 0 ;; esac
+  return 1
+}
+
+crash_like() {
+  [ "$1" -lt 126 ] || return 0
+  case $2 in
+    *'Bun has crashed'* | *'panic('* | *'Bad system call'* | *'Segmentation fault'* | *'Illegal instruction'*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+gate_fail() {
+  GATE_STATUS=$2
+  if [ "$2" -ge 126 ]; then
+    GATE_REASON="$1: $(cct_status_name "$2")"
+  else
+    GATE_REASON="$1: $3"
+  fi
+  return 1
+}
+
+# gate VER FILE -> 0 pass, 1 FAIL (GATE_REASON, GATE_STATUS set), 2 the check itself could not run
+gate() {
+  local c=$1 bin=$2 t=${CLAUDE_TERMUX_GATE_TIMEOUT:-120} tmp=${TMPDIR:-$CCT_PREFIX/tmp}
+  GATE_REASON=''
+  GATE_STATUS=''
+  [ "${CLAUDE_TERMUX_SKIP_GATE:-}" != 1 ] || return 0
+  case $t in '' | *[!0-9]* | 0) t=120 ;; esac
+
+  # The check must not blame the binary for a broken runtime.
+  if ! cct_loader_test; then
+    cct_err "Termux glibc cannot start ($(cct_status_name "$CCT_LOADER_RC")): $(cct_explain_status "$CCT_LOADER_RC")"
+    LAST_FAIL_STATUS=$CCT_LOADER_RC
+    return 2
+  fi
+
+  # Private HOME: the check must work offline and leave the user's ~/.claude alone.
+  GATE_DIR=$(mktemp -d "$tmp/claude-gate.$$.XXXXXX" 2>/dev/null) || GATE_DIR=''
+  if [ -z "$GATE_DIR" ]; then
+    GATE_DIR="$RT/.gate.tmp.$$"
+    mkdir -p -- "$GATE_DIR" 2>/dev/null || GATE_DIR=''
+  fi
+  if [ -z "$GATE_DIR" ] || ! mkdir -p -- "$GATE_DIR/home" 2>/dev/null; then
+    cct_warn "cannot create a temporary directory in $tmp; skipping the start-up check of Claude Code $c"
+    [ -z "$GATE_DIR" ] || rm -rf -- "$GATE_DIR"
+    GATE_DIR=''
+    return 0
+  fi
+
+  GATE_ENV=(
+    "PATH=$CCT_PREFIX/bin"
+    "PREFIX=$CCT_PREFIX"
+    "TMPDIR=$tmp"
+    "TERMUX_VERSION=${TERMUX_VERSION:-${TERMUX_APP__VERSION_NAME:-0.118.0}}"
+    "LANG=${LANG:-en_US.UTF-8}"
+    TERM=dumb
+    BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2=1
+    "HOME=$GATE_DIR/home"
+    "CLAUDE_CONFIG_DIR=$GATE_DIR/home/.claude"
+    DISABLE_AUTOUPDATER=1
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    DISABLE_TELEMETRY=1
+    DISABLE_ERROR_REPORTING=1
+  )
+  if cct_preload_ok; then
+    GATE_ENV+=("LD_PRELOAD=$CCT_PRELOAD")
+  fi
+  [ -z "${NODE_EXTRA_CA_CERTS:-}" ] || GATE_ENV+=("NODE_EXTRA_CA_CERTS=$NODE_EXTRA_CA_CERTS")
+  [ -z "${SSL_CERT_FILE:-}" ] || GATE_ENV+=("SSL_CERT_FILE=$SSL_CERT_FILE")
+
+  local rc=0
+  # a. the binary starts and is the version it claims to be
+  gate_step "$t" "$bin" --version
+  if interrupted "$GR_RC"; then
+    rc=2
+  elif crash_like "$GR_RC" "$GR_OUT"; then
+    gate_fail '--version' "$GR_RC" 'crashed' || rc=1
+  elif [ "$GR_RC" -ne 0 ]; then
+    gate_fail '--version' "$GR_RC" "exit status $GR_RC" || rc=1
+  else
+    case $GR_OUT in
+      *"$c"*) ;;
+      *) gate_fail '--version' 0 "did not report version $c" || rc=1 ;;
+    esac
+  fi
+  # b. multicall self-exec, the way the Bash tool's grep/find/rg functions do it (F2-F4): a bionic bash with
+  #    the dual preload execs the binary with argv[0]=rg
+  if [ "$rc" -eq 0 ]; then
+    # shellcheck disable=SC2016
+    gate_step "$t" "$CCT_PREFIX/bin/bash" -c 'exec -a rg "$1" --version' bash "$bin"
+    if interrupted "$GR_RC"; then
+      rc=2
+    elif crash_like "$GR_RC" "$GR_OUT"; then
+      gate_fail 'embedded rg (exec -a rg)' "$GR_RC" 'crashed' || rc=1
+    fi
+  fi
+  # c. full initialisation (event loop, config, addons). A normal non-zero exit is not a failure: the flag
+  #    may disappear upstream one day.
+  if [ "$rc" -eq 0 ]; then
+    gate_step "$t" "$bin" --init-only
+    if interrupted "$GR_RC"; then
+      rc=2
+    elif crash_like "$GR_RC" "$GR_OUT"; then
+      gate_fail '--init-only' "$GR_RC" 'crashed' || rc=1
+    fi
+  fi
+
+  rm -rf -- "$GATE_DIR"
+  GATE_DIR=''
+  [ "$rc" -ne 2 ] || cct_err "the start-up check of Claude Code $c was interrupted; it will run again at the next start"
+  return "$rc"
+}
+
+# mark_bad VER REASON [STATUS]: write the marker (mtime = pristine's) and warn - always, TTY or not.
+mark_bad() {
+  local c=$1 reason=$2 status=${3:--} f="$RT/$1.bad" t="$RT/.$1.bad.tmp.$$"
+  LAST_FAIL_STATUS=$status
+  if {
+    printf 'version=%s\n' "$c"
+    printf 'reason=%s\n' "$reason"
+    printf 'status=%s\n' "$status"
+    printf 'date=%(%Y-%m-%dT%H:%M:%S%z)T\n' -1
+    printf 'wrapper=%s\n' "${CCT_VERSION:-unknown}"
+  } > "$t" 2>/dev/null; then
+    touch -r "$VERS/$c" -- "$t" 2>/dev/null || true
+    mv -f -- "$t" "$f" 2>/dev/null || rm -f -- "$t"
+  else
+    rm -f -- "$t"
+  fi
+  if [ -n "$CUR" ]; then
+    printf 'claude: Claude Code %s failed the Termux start-up check (%s); staying on %s. Details: claude-termux status\n' \
+      "$c" "$reason" "$CUR" >&2
+  else
+    printf 'claude: Claude Code %s failed the Termux start-up check (%s). Details: claude-termux status\n' \
+      "$c" "$reason" >&2
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# adoption
+
+# adopt_one VER [SKIP_GATE] -> 0 the runnable copy RT/VER is in place
+#                              1 the version is bad (marked)      2 could not be done now (not marked)
+adopt_one() {
+  local c=$1 skip=${2:-0} src="$VERS/$1" tmp="$RT/.$1.tmp.$$" size free out rc
+  local -a h=()
+
+  size=$(stat -c %s -- "$src" 2>/dev/null) || {
+    cct_err "cannot read $src"
+    return 2
+  }
+  free=$(cct_free_kb "$RT") || free=''
+  if [ -n "$free" ] && [ "$free" -lt $(((size + 1023) / 1024 + 32768)) ]; then
+    cct_err "not enough free space to prepare Claude Code $c (need $((size / 1048576 + 32)) MiB, have $((free / 1024)) MiB in $RT)"
+    return 2
+  fi
+
+  progress "preparing Claude Code $c for Termux..."
+  TMP_FILE=$tmp
+  if ! cp -- "$src" "$tmp" 2>/dev/null || ! chmod 755 -- "$tmp"; then
+    rm -f -- "$tmp"
+    TMP_FILE=''
+    cct_err "cannot copy $src to $RT (disk full?)"
+    return 2
+  fi
+
+  # ELF64, little-endian, for this machine (e_machine: 183 = aarch64, 62 = x86_64)
+  out=$(od -An -v -tu1 -N20 -- "$tmp" 2>/dev/null) || out=''
+  read -r -d '' -a h <<<"$out" || true
+  rc=1
+  if [ "${#h[@]}" -eq 20 ] && [ "${h[0]} ${h[1]} ${h[2]} ${h[3]}" = '127 69 76 70' ] &&
+    [ "${h[4]}" = 2 ] && [ "${h[5]}" = 1 ]; then
+    case "$CCT_ARCH:$((h[18] + 256 * h[19]))" in
+      aarch64:183 | x86_64:62) rc=0 ;;
+    esac
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f -- "$tmp"
+    TMP_FILE=''
+    mark_bad "$c" "not a $CCT_ARCH ELF"
+    return 1
+  fi
+
+  rc=0
+  out=$("$CCT_LIBEXEC/set-interp" "$tmp" "$CCT_LDSO" 2>&1) || rc=$?
+  case $rc in
+    0 | 3) ;; # 3 = static binary, no interpreter to rewrite: let the start-up check decide
+    2)
+      rm -f -- "$tmp"
+      TMP_FILE=''
+      mark_bad "$c" "not a usable $CCT_ARCH ELF (set-interp)"
+      return 1
+      ;;
+    *)
+      rm -f -- "$tmp"
+      TMP_FILE=''
+      cct_err "cannot rewrite the ELF interpreter of Claude Code $c (status $rc: ${out:-no message})"
+      return 2
+      ;;
+  esac
+
+  if [ "$skip" != 1 ]; then
+    rc=0
+    gate "$c" "$tmp" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      rm -f -- "$tmp"
+      TMP_FILE=''
+      [ "$rc" -ne 1 ] || mark_bad "$c" "$GATE_REASON" "$GATE_STATUS"
+      return "$rc"
+    fi
+  fi
+
+  # The data must be on disk before the old version is pruned: after a power loss a renamed but unwritten
+  # file would be the only copy left.
+  sync -- "$tmp" 2>/dev/null || true
+  if ! mv -f -- "$tmp" "$RT/$c"; then
+    rm -f -- "$tmp"
+    TMP_FILE=''
+    cct_err "cannot move the prepared copy into $RT"
+    return 2
+  fi
+  TMP_FILE=''
+  return 0
+}
+
+# select_version VER REF: write .selected atomically, with the mtime of REF, and clear VER's bad marker.
+select_version() {
+  local v=$1 ref=$2 t="$RT/.selected.tmp.$$"
+  if ! printf '%s\n' "$v" > "$t" 2>/dev/null; then
+    rm -f -- "$t"
+    cct_err "cannot write $RT/.selected (disk full?)"
+    return 1
+  fi
+  [ ! -e "$ref" ] || touch -r "$ref" -- "$t" 2>/dev/null || true
+  if ! mv -f -- "$t" "$RT/.selected"; then
+    rm -f -- "$t"
+    return 1
+  fi
+  rm -f -- "$RT/$v.bad"
+  return 0
+}
+
+# Newest runnable copy in RT (fallback when .selected is lost), in REPLY.
+newest_runnable() {
+  local f v
+  REPLY=''
+  for f in "$RT"/[0-9]*; do
+    v=${f##*/}
+    case $v in *.bad) continue ;; esac
+    if ! cct_is_version "$v" || ! runnable "$v"; then
+      continue
+    fi
+    if [ -z "$REPLY" ] || [ "$f" -nt "$RT/$REPLY" ]; then
+      REPLY=$v
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# pruning (Claude's own cleanup is off in externally-managed-launcher mode, U6)
+
+# Stale in-flight files: ours with a dead pid, and Claude's own download temp files older than a day.
+prune_temps() {
+  local f pid
+  for f in "$RT"/.*.tmp.* "$RT"/.lock.stale.*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    pid=${f##*.}
+    case $pid in '' | *[!0-9]*) continue ;; esac
+    [ "$pid" != "$$" ] || continue
+    ! kill -0 "$pid" 2>/dev/null || continue
+    rm -rf -- "$f"
+  done
+  # private HOME directories of start-up checks that were killed: claude-gate.<pid>.XXXXXX
+  for f in "${TMPDIR:-$CCT_PREFIX/tmp}"/claude-gate.*.*; do
+    if [ ! -d "$f" ] || [ -L "$f" ]; then
+      continue
+    fi
+    pid=${f##*/claude-gate.}
+    pid=${pid%%.*}
+    case $pid in '' | *[!0-9]*) continue ;; esac
+    [ "$pid" != "$$" ] || continue
+    ! kill -0 "$pid" 2>/dev/null || continue
+    rm -rf -- "$f"
+  done
+  for f in "$VERS"/*.tmp.*; do
+    [ -f "$f" ] || continue
+    find "$VERS" -maxdepth 1 -type f -name '*.tmp.*' -mtime +0 -exec rm -f -- {} + 2>/dev/null || true
+    break
+  done
+}
+
+# prune SEL. Never leaves VERS, never follows a symlink, never deletes a runnable copy a live process executes.
+prune() {
+  local sel=$1 f v ref inuse rt_real
+  local -a old=()
+  prune_temps
+  [ -n "$sel" ] || return 0
+
+  # Pristine files older than the selected one are older installs. Newer ones stay: pending, known-bad
+  # (deleting one makes Claude download it again every 30 minutes), or skipped on purpose by `--select`.
+  ref="$VERS/$sel"
+  [ -e "$ref" ] || ref="$RT/.selected"
+  if [ -e "$ref" ]; then
+    for f in "$VERS"/[0-9]*; do
+      v=${f##*/}
+      case $v in *.tmp.*) continue ;; esac
+      if ! cct_is_version "$v" || [ ! -f "$f" ] || [ -L "$f" ] || [ "$v" = "$sel" ]; then
+        continue
+      fi
+      ! [ "$f" -nt "$ref" ] || continue
+      rm -f -- "$f"
+    done
+  fi
+
+  # Runnable copies other than the selected one - unless a live process runs them: sessions bake that path
+  # into their shell snapshot (F4, DC11). One readlink call for all processes.
+  for f in "$RT"/[0-9]*; do
+    v=${f##*/}
+    case $v in *.bad) continue ;; esac
+    if ! cct_is_version "$v" || [ ! -f "$f" ] || [ -L "$f" ] || [ "$v" = "$sel" ]; then
+      continue
+    fi
+    old+=("$v")
+  done
+  if [ "${#old[@]}" -gt 0 ]; then
+    inuse=$(readlink /proc/[0-9]*/exe 2>/dev/null) || true
+    rt_real=$(cd -P -- "$RT" 2>/dev/null && pwd -P) || rt_real=$RT
+    # no answer at all means /proc cannot be read: then nothing is known to be unused
+    if [ -n "$inuse" ]; then
+      for v in "${old[@]}"; do
+        case $'\n'"$inuse"$'\n' in
+          *$'\n'"$rt_real/$v"$'\n'* | *$'\n'"$rt_real/$v (deleted)"$'\n'*) continue ;;
+        esac
+        rm -f -- "$RT/$v"
+      done
+    fi
+  fi
+
+  # markers whose pristine file is gone
+  for f in "$RT"/*.bad; do
+    [ -f "$f" ] || continue
+    v=${f##*/}
+    v=${v%.bad}
+    [ -e "$VERS/$v" ] || rm -f -- "$f"
+  done
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# modes
+
+explain_failure() {
+  case $LAST_FAIL_STATUS in
+    159 | 126 | 127) cct_err "$(cct_explain_status "$LAST_FAIL_STATUS")" ;;
+  esac
+}
+
+# take_lock: nowait when a runnable selection exists (the caller then just runs it), else wait.
+take_lock() {
+  local rc=0
+  lock_acquire nowait || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    if [ -n "$CUR" ]; then
+      # another start-up is adopting a new version right now: do not wait, run what we have
+      emit "$CUR"
+      exit 0
+    fi
+    progress 'waiting for another claude start-up that is preparing Claude Code...'
+    rc=0
+    lock_acquire wait || rc=$?
+    cct_read_selected
+    CUR=$CCT_SEL
+  fi
+  if [ "$rc" -ne 0 ]; then
+    cct_warn "cannot take the lock $RT/.lock; continuing without it"
+  fi
+}
+
+do_launch() {
+  local c result='' rc
+  if ! mkdir -p -- "$RT" 2>/dev/null; then
+    cct_err "cannot create $RT"
+    exit 1
+  fi
+  cct_read_selected
+  CUR=$CCT_SEL
+  take_lock
+
+  if [ "${1:-}" = retry ]; then
+    cct_heal || true
+    rm -f -- "$RT"/*.bad
+    # verify the current copy; rebuild it from the pristine file if it does not start any more
+    if [ -n "$CUR" ]; then
+      rc=0
+      gate "$CUR" "$RT/$CUR" || rc=$?
+      if [ "$rc" -eq 1 ] && is_candidate "$CUR"; then
+        cct_warn "the runnable copy of Claude Code $CUR does not start ($GATE_REASON); rebuilding it from $VERS/$CUR"
+        adopt_one "$CUR" || true
+      elif [ "$rc" -eq 1 ]; then
+        cct_warn "the runnable copy of Claude Code $CUR does not start ($GATE_REASON) and its original file is gone - re-run the claude-code-termux installer with --force"
+      fi
+    fi
+  fi
+
+  if [ -n "$CUR" ]; then
+    list_candidates pending
+  else
+    list_candidates all
+  fi
+  if [ "${#CANDS[@]}" -gt 0 ] && [ "${1:-}" != retry ]; then
+    # something to adopt: a good moment to refresh the runtime glue (e.g. links for interpreters installed
+    # since). Skipped when the launcher only came here to prune.
+    cct_heal || true
+  fi
+  for c in "${CANDS[@]}"; do
+    if [ "$c" = "$CUR" ]; then
+      # the selected version was written again (same version re-downloaded): only resynchronise the mtime
+      touch -r "$VERS/$c" -- "$RT/.selected" 2>/dev/null || true
+      result=$c
+      break
+    fi
+    if runnable "$c"; then
+      # adopted earlier (e.g. interrupted before the switch)
+      if select_version "$c" "$VERS/$c"; then
+        result=$c
+        break
+      fi
+      continue
+    fi
+    rc=0
+    adopt_one "$c" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      if select_version "$c" "$VERS/$c"; then
+        result=$c
+      fi
+      break
+    fi
+    [ "$rc" -eq 1 ] || break # 2 = no space / I/O trouble: older candidates would fail the same way
+  done
+
+  if [ -z "$result" ]; then
+    if [ -n "$CUR" ]; then
+      result=$CUR
+    else
+      newest_runnable
+      if [ -n "$REPLY" ]; then
+        c=$REPLY
+        if [ -e "$VERS/$c" ]; then
+          select_version "$c" "$VERS/$c" || true
+        else
+          select_version "$c" "$RT/$c" || true
+        fi
+        result=$c
+      fi
+    fi
+  fi
+  if [ -z "$result" ]; then
+    if [ "${#CANDS[@]}" -eq 0 ] && [ -z "$LAST_FAIL_STATUS" ]; then
+      cct_err "Claude Code is not installed (no version in $VERS) - run the claude-code-termux installer again"
+    else
+      cct_err "no Claude Code version in $VERS passed the Termux start-up check"
+      explain_failure
+    fi
+    exit 1
+  fi
+
+  prune "$result"
+  emit "$result"
+}
+
+do_select() {
+  local v=$1 force=$2 f newest='' rc
+  if ! cct_is_version "$v"; then
+    cct_err "not a version number: $v"
+    exit 2
+  fi
+  if ! mkdir -p -- "$RT" 2>/dev/null; then
+    cct_err "cannot create $RT"
+    exit 1
+  fi
+  cct_read_selected
+  CUR=$CCT_SEL
+  rc=0
+  lock_acquire wait || rc=$?
+  [ "$rc" -eq 0 ] || cct_warn "cannot take the lock $RT/.lock; continuing without it"
+  cct_heal || true
+
+  if ! runnable "$v"; then
+    if ! is_candidate "$v"; then
+      cct_err "Claude Code $v is not on this device - install it first with: claude install $v"
+      exit 1
+    fi
+    rc=0
+    adopt_one "$v" "$force" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      explain_failure
+      exit 1
+    fi
+  fi
+
+  # mtime = the newest pristine file, so that no other on-disk version looks newer than the choice: it sticks
+  # until Claude's updater installs something new.
+  for f in "$VERS"/[0-9]*; do
+    is_candidate "${f##*/}" || continue
+    if [ -z "$newest" ] || [ "$f" -nt "$newest" ]; then
+      newest=$f
+    fi
+  done
+  [ -n "$newest" ] || newest="$RT/$v"
+  select_version "$v" "$newest" || exit 1
+  prune "$v"
+  emit "$v"
+}
+
+do_prune() {
+  local rc=0
+  [ -d "$RT" ] || exit 0
+  cct_read_selected
+  lock_acquire nowait || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    cct_say 'another claude start-up is preparing a version right now; try again in a moment'
+    exit 0
+  fi
+  prune "$CCT_SEL"
+}
+
+CUR=''
+case ${1:-} in
+  --launch) do_launch ;;
+  --retry) do_launch retry ;;
+  --select)
+    force=0
+    [ "${3:-}" != --force ] || force=1
+    if [ -z "${2:-}" ]; then
+      cct_err 'usage: adopt --select VERSION [--force]'
+      exit 2
+    fi
+    do_select "$2" "$force"
+    ;;
+  --prune) do_prune ;;
+  --heal) cct_heal quiet ;;
+  *)
+    cct_err 'usage: adopt --launch | --select VERSION [--force] | --retry | --prune | --heal'
+    exit 2
+    ;;
+esac

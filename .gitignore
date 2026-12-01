@@ -1,0 +1,14 @@
+# test suite output and download cache (also listed in tests/.gitignore)
+/tests/.out/
+/tests/.cache/
+
+# never commit Claude Code binaries or release mirrors
+claude-*-linux-*
+*.zst
+
+# editors and OS
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,135 @@
+#!@TERMUX_PREFIX@/bin/bash
+# shellcheck disable=SC2239 # the installer replaces @TERMUX_PREFIX@ with the absolute Termux prefix
+# claude-code-termux launcher - the hot path behind `claude`.
+#
+# Runs on EVERY start of Claude Code, including Claude's own self-spawns of ~/.local/bin/claude (F6), so the
+# fast path must not fork (the one exception: getprop, when TZ is unset). No `set -e`: a failed check has to
+# degrade, not abort. Arguments and ARGV0 are passed through untouched.
+#
+# Selection: $RT/.selected names the runnable copy; its mtime equals the mtime of the pristine file it was made
+# from. Any pristine version file newer than that (and not known-bad) means "Claude's updater installed
+# something": the slow path (adopt) then copies, rewrites the interpreter, smoke-tests and switches.
+
+LIBEXEC='@TERMUX_PREFIX@/libexec/claude-code-termux'
+
+# shellcheck source=/dev/null
+. "$LIBEXEC/config" 2>/dev/null
+if [ -z "${CCT_PREFIX:-}" ] || [ -z "${CCT_LDSO:-}" ]; then
+  echo "claude: claude-code-termux is damaged ($LIBEXEC/config is missing) - re-run its installer" >&2
+  exit 127
+fi
+if [ -z "${HOME:-}" ]; then
+  echo 'claude: HOME is not set' >&2
+  exit 127
+fi
+if [ ! -x "$CCT_LDSO" ]; then
+  echo 'claude: Termux glibc is missing - run: claude-termux repair' >&2
+  exit 127
+fi
+
+VERS=${XDG_DATA_HOME:-$HOME/.local/share}/claude/versions
+RT=$VERS/termux
+PRE=$LIBEXEC/preload
+GLIBC=$CCT_PREFIX/glibc
+version_re='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.+_-]+)?$'
+
+sel=
+[ -r "$RT/.selected" ] && IFS= read -r sel < "$RT/.selected"
+
+slow=0
+if [[ ! $sel =~ $version_re ]] || [ ! -f "$RT/$sel" ] || [ ! -x "$RT/$sel" ]; then
+  slow=1
+else
+  # the same candidate test as adopt: regular, non-empty, executable, version-named, not a download in flight
+  for f in "$VERS"/[0-9]*; do
+    [ "$f" -nt "$RT/.selected" ] || continue
+    v=${f##*/}
+    case $v in *.tmp.*) continue ;; esac
+    if [[ ! $v =~ $version_re ]] || [ ! -f "$f" ] || [ -L "$f" ] || [ ! -s "$f" ] || [ ! -x "$f" ]; then
+      continue
+    fi
+    # known-bad and unchanged since it failed the start-up check: stay on the fast path
+    if [ -e "$RT/$v.bad" ] && ! [ "$f" -nt "$RT/$v.bad" ]; then
+      continue
+    fi
+    slow=1
+    break
+  done
+  if [ "$slow" = 0 ]; then
+    # more than one runnable copy = something to prune
+    n=0
+    for f in "$RT"/[0-9]*; do
+      case $f in *.bad) continue ;; esac
+      [ -f "$f" ] && [ -x "$f" ] && n=$((n + 1))
+    done
+    [ "$n" -gt 1 ] && slow=1
+  fi
+fi
+
+if [ "$slow" = 1 ]; then
+  sel=$("$LIBEXEC/adopt" --launch)
+  rc=$?
+  case $rc in 129 | 130 | 143) exit "$rc" ;; esac # interrupted (Ctrl-C, hang-up): nothing to add
+  if [ "$rc" != 0 ] || [ -z "$sel" ] || [ ! -x "$RT/$sel" ]; then
+    echo 'claude: no runnable Claude Code version is available - run: claude-termux doctor' >&2
+    exit 127
+  fi
+fi
+
+# Self-heal: cheap stats here, repairs in adopt --heal.
+preload_ok=1
+if [ ! -e "$PRE/\$LIB/libtermux-exec.so" ] || [ ! -e "$PRE/lib/libtermux-exec.so" ] ||
+  { [ ! -e "$GLIBC/etc/resolv.conf" ] && [ ! -L "$GLIBC/etc/resolv.conf" ]; } ||
+  [ ! -e "$GLIBC/bin/sh" ] || [ ! -e "$GLIBC/bin/env" ] ||
+  [ -L "$HOME/.local/bin/claude" ] || [ ! -f "$HOME/.local/bin/claude" ] || [ ! -x "$HOME/.local/bin/claude" ]; then
+  "$LIBEXEC/adopt" --heal
+  if [ ! -e "$PRE/\$LIB/libtermux-exec.so" ] || [ ! -e "$PRE/lib/libtermux-exec.so" ]; then
+    # DC8/G9: a dangling preload entry kills every bionic child. Run without termux-exec instead.
+    preload_ok=0
+    echo 'claude: warning: termux-exec preload is broken; #!/usr/bin/env and /bin/sh scripts may fail - run: claude-termux repair' >&2
+  fi
+fi
+
+# Environment. Exported only when missing, except LD_PRELOAD and PATH.
+# Never touched: LD_LIBRARY_PATH (G8), HOME, SHELL, TERM, proxy and CA variables.
+[ -n "${PREFIX:-}" ] || export PREFIX="$CCT_PREFIX"
+# F9: without TERMUX_VERSION Claude refuses its socket directory under /data/data
+[ -n "${TERMUX_VERSION:-}" ] || export TERMUX_VERSION="${TERMUX_APP__VERSION_NAME:-0.118.0}"
+[ -n "${TMPDIR:-}" ] || export TMPDIR="$CCT_PREFIX/tmp"
+# F12: Bun takes the user name from $USER and the time zone from $TZ (Android exports neither)
+if [ -z "${USER:-}" ] && [ -n "${CCT_USER:-}" ]; then
+  export USER="$CCT_USER"
+fi
+if [ -z "${TZ:-}" ] && [ -x /system/bin/getprop ]; then
+  # the one fork of the fast path (`exec`: no second fork). System binaries run without Termux's LD_* variables.
+  tz=$(
+    unset LD_PRELOAD LD_LIBRARY_PATH
+    exec /system/bin/getprop persist.sys.timezone 2>/dev/null
+  )
+  case $tz in
+    '' | *[[:space:]]*) ;;
+    *) export TZ="$tz" ;;
+  esac
+fi
+if [ -z "${BROWSER+x}" ] && [ -x "$CCT_PREFIX/bin/termux-open-url" ]; then
+  export BROWSER=termux-open-url
+fi
+# K2: avoids the only seccomp-trapped syscall on Android 11-14
+[ -n "${BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2+x}" ] || export BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2=1
+# U13: Claude's doctor wants ~/.local/bin on PATH (position irrelevant)
+case ":${PATH:-}:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="${PATH:-$CCT_PREFIX/bin}:$HOME/.local/bin" ;;
+esac
+# G6/G7: one preload valid for both libcs; a plain bionic preload would be fatal for the glibc binary.
+if [ "$preload_ok" = 1 ] && [ "${CLAUDE_TERMUX_PRELOAD:-}" != off ]; then
+  export LD_PRELOAD="$PRE/\$LIB/libtermux-exec.so"
+else
+  unset LD_PRELOAD
+fi
+
+shopt -s execfail
+exec "$RT/$sel" "$@"
+rc=$?
+echo "claude: cannot start $RT/$sel (status $rc) - run: claude-termux doctor" >&2
+exit "$rc"
