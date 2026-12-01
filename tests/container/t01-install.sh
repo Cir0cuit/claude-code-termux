@@ -13,11 +13,25 @@ bootstrap_second_stage
 
 section "first install: bash install.sh (latest from the local mirror)"
 g0=$(mirror_binary_gets)
+z0=$(mirror_stat zst_gets) p0=$(mirror_stat plain_gets)
 install_product install1
 show "$LASTLOG" 30
 assert_rc "install.sh exits 0" 0
 note "first install took ${DUR}s"
 assert_contains "installer reports the version" "$OUT" "$WANT"
+# A9 (INS-7): the first network request is announced (it can take a while on a bad connection)
+assert_contains "installer announces the release check" "$SOUT" "claude-termux: Checking the Claude Code release (latest)..."
+# T-ZST: phones have zstd (Termux bootstrap) and upstream serves claude.zst: that is the path real installs take
+if ! command -v zstd >/dev/null 2>&1; then
+	skip "compressed download path: no zstd in this Termux image"
+elif ! mirror_has_zst "$WANT"; then
+	skip "compressed download path: the local mirror has no claude.zst for $WANT (see the harness warning)"
+else
+	assert_contains "installer took the compressed download" "$OUT" "compressed"
+	assert_eq "mirror: claude.zst fetched once" "$(($(mirror_stat zst_gets) - z0))" 1
+	assert_eq "mirror: uncompressed claude not fetched" "$(($(mirror_stat plain_gets) - p0))" 0
+	assert_not_contains "no fallback warning" "$OUT" "could not be verified"
+fi
 
 section "stubs and commands"
 check "claude resolves to \$PREFIX/bin/claude" test "$(command -v claude)" = "$P/bin/claude"
@@ -44,6 +58,8 @@ assert_eq "CCT_LDSO" "$(cfg CCT_LDSO)" "$ldso"
 check "CCT_LDSO is executable" test -x "$ldso"
 assert_eq "CCT_USER" "$(cfg CCT_USER)" "$(id -un)"
 assert_eq "CCT_VERSION matches VERSION file" "$(cfg CCT_VERSION)" "$(head -n1 "$LIBEXEC/VERSION" 2>/dev/null)"
+# A5: the installer tested that the Android linker loads the dual preload and recorded the result
+assert_eq "CCT_PRELOAD_MODE (the bionic linker loads the dual preload)" "$(cfg CCT_PRELOAD_MODE)" "dual"
 
 section "runtime glue"
 PD=$LIBEXEC/preload
@@ -97,9 +113,23 @@ if [ -x /system/bin/getprop ]; then
 else
 	note "no getprop (phone fs fixture off): TZ check skipped"
 fi
-probe_env envprobe-nophone -u LD_PRELOAD -u TERMUX_VERSION
+# T-ENV (TST-9): termux-docker's entrypoint already exports PREFIX/TMPDIR/TZ, so remove everything the launcher is
+# responsible for (e.g. a start from termux-job-scheduler or `env -i`) and check that the launcher sets each one
+probe_env envprobe-nophone -u LD_PRELOAD -u TERMUX_VERSION -u PREFIX -u TMPDIR -u USER -u TZ
 check "TERMUX_VERSION exported when missing (F9)" test -n "$(probe_get TERMUX_VERSION | grep -v '<unset>')"
 assert_eq "LD_PRELOAD exported when missing" "$(probe_get LD_PRELOAD)" "$LIBEXEC/preload/\$LIB/libtermux-exec.so"
+assert_eq "PREFIX exported when missing" "$(probe_get PREFIX)" "$P"
+assert_eq "TMPDIR exported when missing" "$(probe_get TMPDIR)" "$P/tmp"
+assert_eq "USER exported when missing (F12)" "$(probe_get USER)" "$(id -un)"
+if [ -x /system/bin/getprop ]; then
+	assert_eq "TZ exported from getprop when missing (F12)" "$(probe_get TZ)" "Europe/Berlin"
+else
+	skip "TZ from getprop with an empty environment: no /system/bin/getprop (phone fs fixture off)"
+fi
+mkdir -p "$HOME/tmp-cct"
+probe_env envprobe-inherit TMPDIR="$HOME/tmp-cct" PREFIX="$P" USER=someone
+assert_eq "inherited TMPDIR is kept" "$(probe_get TMPDIR)" "$HOME/tmp-cct"
+assert_eq "inherited USER is kept" "$(probe_get USER)" "someone"
 
 section "claude-termux"
 run_cap status claude-termux status
@@ -110,6 +140,8 @@ assert_contains "claude-termux version" "$OUT" "$(head -n1 "$LIBEXEC/VERSION" 2>
 run_cap ctdoctor timeout 300 claude-termux doctor
 show "$LASTLOG" 40
 assert_rc "claude-termux doctor exits 0 (no FAIL)" 0
+assert_contains "doctor: the Android linker loads the dual preload (A5)" "$OUT" "ok    the Android linker loads the dual preload"
+assert_contains "doctor: Bun starts a child process (A6)" "$OUT" "ok    Claude Code can start child processes"
 
 section "second run: idempotent and fast"
 snap() { sha256sum "$P/bin/claude" "$HOME/.local/bin/claude" "$LIBEXEC"/* 2>/dev/null; find "$VERS" -maxdepth 2 \( -type f -o -type l \) -printf '%p %s %m %T@\n' 2>/dev/null | sort; }

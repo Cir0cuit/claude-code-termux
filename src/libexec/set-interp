@@ -17,7 +17,11 @@
 #              3 no PT_INTERP (static binary: nothing to rewrite)       4 I/O error or verification failed
 # Tools: od, dd, stat, truncate (coreutils) and bash's printf.
 
+# LAU-3 / LAU-4: an exported BASHOPTS must not change how this script globs and matches, and with
+# POSIXLY_CORRECT the GNU tools stop reading options at the first operand.
+shopt -u nullglob failglob dotglob nocaseglob nocasematch extglob 2>/dev/null
 set -u
+unset POSIXLY_CORRECT
 LC_ALL=C # ${#new} must count bytes
 export LC_ALL
 

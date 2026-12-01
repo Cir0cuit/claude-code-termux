@@ -4,16 +4,27 @@
 #
 # Runs on EVERY start of Claude Code, including Claude's own self-spawns of ~/.local/bin/claude (F6), so the
 # fast path must not fork (the one exception: getprop, when TZ is unset). No `set -e`: a failed check has to
-# degrade, not abort. Arguments and ARGV0 are passed through untouched.
+# degrade, not abort. Arguments are passed through untouched; argv[0] of the binary is the path of the runnable
+# copy (the sh stub cannot keep the caller's argv[0]); an ARGV0 variable in the environment is passed through.
 #
 # Selection: $RT/.selected names the runnable copy; its mtime equals the mtime of the pristine file it was made
 # from. Any pristine version file newer than that (and not known-bad) means "Claude's updater installed
 # something": the slow path (adopt) then copies, rewrites the interpreter, smoke-tests and switches.
+# While a version is pinned (`claude-termux use`, $RT/.pinned) adopt keeps .selected at least as new as every
+# pristine file, so the fast path is taken although newer versions are on disk. A marker that does not hold a
+# version is repaired by adopt (slow path once).
+
+# LAU-3: an exported BASHOPTS must not change how this script globs and matches. The options that were on are
+# switched back on right before the exec, so that Claude's children see the BASHOPTS the user exported.
+cct_bashopts=${BASHOPTS:-}
+shopt -u nullglob failglob dotglob nocaseglob nocasematch extglob 2>/dev/null
 
 LIBEXEC='@TERMUX_PREFIX@/libexec/claude-code-termux'
 
+CCT_PRELOAD_MODE=dual # a config without the line means dual
+# the -r test: in POSIX mode (POSIXLY_CORRECT) a failing `.` would end the shell without our message
 # shellcheck source=/dev/null
-. "$LIBEXEC/config" 2>/dev/null
+[ -r "$LIBEXEC/config" ] && . "$LIBEXEC/config" 2>/dev/null
 if [ -z "${CCT_PREFIX:-}" ] || [ -z "${CCT_LDSO:-}" ]; then
   echo "claude: claude-code-termux is damaged ($LIBEXEC/config is missing) - re-run its installer" >&2
   exit 127
@@ -39,6 +50,11 @@ sel=
 slow=0
 if [[ ! $sel =~ $version_re ]] || [ ! -f "$RT/$sel" ] || [ ! -x "$RT/$sel" ]; then
   slow=1
+elif [ -e "/proc/$$" ] && [ "$RT/.selected" -nt "/proc/$$" ]; then
+  # UPD-3: the selection is dated in the future (the device clock was ahead when it was made). Nothing Claude's
+  # updater writes from now on would look newer; adopt corrects the dates. A procfs inode is created at its
+  # first lookup, so its times are "now" - and the comparison costs no fork.
+  slow=1
 else
   # the same candidate test as adopt: regular, non-empty, executable, version-named, not a download in flight
   for f in "$VERS"/[0-9]*; do
@@ -56,25 +72,50 @@ else
     break
   done
   if [ "$slow" = 0 ]; then
-    # more than one runnable copy = something to prune
+    # more than one runnable copy = something to prune. The same test as adopt's prune (LAU-6): a stray file
+    # that prune would never remove (a backup like 2.1.333.bak, a symlink) must not cost a fork on every start.
     n=0
     for f in "$RT"/[0-9]*; do
-      case $f in *.bad) continue ;; esac
-      [ -f "$f" ] && [ -x "$f" ] && n=$((n + 1))
+      v=${f##*/}
+      [[ $v =~ $version_re ]] && [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] && n=$((n + 1))
     done
     [ "$n" -gt 1 ] && slow=1
+  fi
+  if [ "$slow" = 0 ] && [ -e "$RT/.pinned" ]; then
+    # NEW-4: a pin marker that does not hold a version (damaged, or cut short by a power loss) - adopt writes
+    # it again for the version that is selected now, so the pin stays in force. A read, no fork.
+    pin=
+    { IFS= read -r pin < "$RT/.pinned"; } 2>/dev/null
+    [[ $pin =~ $version_re ]] || slow=1
   fi
 fi
 
 if [ "$slow" = 1 ]; then
-  sel=$("$LIBEXEC/adopt" --launch)
+  sel=$(BASH_ENV='' "$LIBEXEC/adopt" --launch)
   rc=$?
-  case $rc in 129 | 130 | 143) exit "$rc" ;; esac # interrupted (Ctrl-C, hang-up): nothing to add
-  if [ "$rc" != 0 ] || [ -z "$sel" ] || [ ! -x "$RT/$sel" ]; then
-    echo 'claude: no runnable Claude Code version is available - run: claude-termux doctor' >&2
-    exit 127
+  case $rc in 129 | 130 | 131 | 143) exit "$rc" ;; esac # interrupted (Ctrl-C, hang-up): nothing to add
+  if [ "$rc" != 0 ] || [[ ! $sel =~ $version_re ]] || [ ! -f "$RT/$sel" ] || [ ! -x "$RT/$sel" ]; then
+    # LAU-1: adopt failed or was killed (Android's low-memory or phantom-process killer), or the version it
+    # named was pruned by a concurrent start meanwhile. That is no reason to give up while a valid selection
+    # exists: read it again.
+    sel=
+    [ -r "$RT/.selected" ] && IFS= read -r sel < "$RT/.selected"
+    if [[ ! $sel =~ $version_re ]] || [ ! -f "$RT/$sel" ] || [ ! -x "$RT/$sel" ]; then
+      echo 'claude: no runnable Claude Code version is available - run: claude-termux doctor' >&2
+      exit 127
+    fi
   fi
 fi
+
+# UPD-1: Claude reports "Successfully updated" although a pinned version stays in use - say why, where it shows.
+case ${1:-} in
+  update | install)
+    pin=
+    [ -r "$RT/.pinned" ] && { IFS= read -r pin < "$RT/.pinned"; } 2>/dev/null
+    # only a version number is ever printed: the marker's content is not trusted to be terminal-safe (NEW-4)
+    [[ $pin =~ $version_re ]] && echo "claude: note: Claude Code is pinned to $pin (claude-termux use); updates are downloaded but not used until you run: claude-termux unpin" >&2
+    ;;
+esac
 
 # Self-heal: cheap stats here, repairs in adopt --heal.
 preload_ok=1
@@ -82,7 +123,7 @@ if [ ! -e "$PRE/\$LIB/libtermux-exec.so" ] || [ ! -e "$PRE/lib/libtermux-exec.so
   { [ ! -e "$GLIBC/etc/resolv.conf" ] && [ ! -L "$GLIBC/etc/resolv.conf" ]; } ||
   [ ! -e "$GLIBC/bin/sh" ] || [ ! -e "$GLIBC/bin/env" ] ||
   [ -L "$HOME/.local/bin/claude" ] || [ ! -f "$HOME/.local/bin/claude" ] || [ ! -x "$HOME/.local/bin/claude" ]; then
-  "$LIBEXEC/adopt" --heal
+  BASH_ENV='' "$LIBEXEC/adopt" --heal
   if [ ! -e "$PRE/\$LIB/libtermux-exec.so" ] || [ ! -e "$PRE/lib/libtermux-exec.so" ]; then
     # DC8/G9: a dangling preload entry kills every bionic child. Run without termux-exec instead.
     preload_ok=0
@@ -108,6 +149,22 @@ if [ -z "${TZ:-}" ] && [ -x /system/bin/getprop ]; then
   )
   case $tz in
     '' | *[[:space:]]*) ;;
+    GMT[+-]*)
+      # DEV-3: a Java-style fixed offset. In the property GMT+03:00 means UTC+3 (bionic flips the sign when it
+      # reads it); in $TZ the same text means three hours WEST. Whole hours have an Olson name with the
+      # inverted sign that bionic and ICU both understand; anything else stays unset (children then read the
+      # property themselves, Claude shows UTC).
+      if [[ $tz =~ ^GMT([+-])([0-9]{1,2})(:?00)?$ ]]; then
+        h=$((10#${BASH_REMATCH[2]}))
+        if [ "$h" -eq 0 ]; then
+          export TZ=Etc/GMT
+        elif [ "${BASH_REMATCH[1]}" = + ] && [ "$h" -le 14 ]; then
+          export TZ="Etc/GMT-$h"
+        elif [ "${BASH_REMATCH[1]}" = - ] && [ "$h" -le 12 ]; then
+          export TZ="Etc/GMT+$h"
+        fi
+      fi
+      ;;
     *) export TZ="$tz" ;;
   esac
 fi
@@ -122,14 +179,37 @@ case ":${PATH:-}:" in
   *) export PATH="${PATH:-$CCT_PREFIX/bin}:$HOME/.local/bin" ;;
 esac
 # G6/G7: one preload valid for both libcs; a plain bionic preload would be fatal for the glibc binary.
-if [ "$preload_ok" = 1 ] && [ "${CLAUDE_TERMUX_PRELOAD:-}" != off ]; then
+# DEV-1: CCT_PRELOAD_MODE=off (config) = this device's Android linker cannot load the dual preload.
+if [ "$preload_ok" = 1 ] && [ "${CLAUDE_TERMUX_PRELOAD:-}" != off ] && [ "$CCT_PRELOAD_MODE" != off ]; then
   export LD_PRELOAD="$PRE/\$LIB/libtermux-exec.so"
 else
   unset LD_PRELOAD
 fi
+# LAU-3: hand back what the stub moved aside, and the shell options an exported BASHOPTS had switched on
+if [ -n "${CCT_SAVED_BASH_ENV+x}" ]; then
+  export BASH_ENV="$CCT_SAVED_BASH_ENV"
+  unset CCT_SAVED_BASH_ENV
+fi
+case $cct_bashopts in
+  *glob* | *nocasematch*)
+    for o in nullglob failglob dotglob nocaseglob nocasematch extglob; do
+      case ":$cct_bashopts:" in *":$o:"*) shopt -s "$o" 2>/dev/null ;; esac
+    done
+    ;;
+esac
 
 shopt -s execfail
+# shellcheck disable=SC2093 # execfail: the script continues when the file cannot be executed
 exec "$RT/$sel" "$@"
 rc=$?
+# LAU-1: the copy vanished between the test and the exec (pruned by a concurrent start that switched to a newer
+# version). The selection has moved on: try it once.
+new=
+[ -r "$RT/.selected" ] && IFS= read -r new < "$RT/.selected"
+if [ "$new" != "$sel" ] && [[ $new =~ $version_re ]] && [ -f "$RT/$new" ] && [ -x "$RT/$new" ]; then
+  sel=$new
+  exec "$RT/$sel" "$@"
+  rc=$?
+fi
 echo "claude: cannot start $RT/$sel (status $rc) - run: claude-termux doctor" >&2
 exit "$rc"

@@ -47,4 +47,26 @@ run_cap after claude --version
 assert_contains "runs $NEWV" "$SOUT" "$NEWV (Claude Code)"
 check_not "old runnable copy $OLDV pruned once unused" test -e "$RT/$OLDV"
 assert_eq "exactly one runnable copy" "$(ls "$RT" | grep -cE '^[0-9]+\.[0-9]+\.[0-9]+')" 1
+
+section ".selected is replaced atomically (T-ATOMIC, strace)"
+if ! have_strace; then
+	skip ".selected written by rename (strace): $(is_qemu && echo "$QEMU_WHY" || echo 'strace not installed')"
+else
+	if have_fakes; then
+		AV=90.0.1
+		stage_fake good-90.0.1 "$AV"
+	else
+		AV=$OLDV
+		stage_version "$AV"
+	fi
+	strace -f -s 200 -e trace=openat,open,creat,truncate,rename,renameat,renameat2 -o "$OUTD/sel.strace" \
+		claude --version </dev/null >"$OUTD/atomic.out" 2>"$OUTD/atomic.err"
+	assert_contains "traced start adopted $AV" "$(cat "$OUTD/atomic.out")" "$AV (Claude Code)"
+	if grep -aqE "rename(at2?)?\(.*\.selected\.tmp\.[0-9]+\".*/termux/\.selected\"" "$OUTD/sel.strace"; then
+		ok ".selected written by rename of .selected.tmp.<pid>"
+	else bad "no rename of .selected.tmp.<pid> onto .selected in sel.strace"; fi
+	w=$(grep -aE "open(at)?\(.*/termux/\.selected\".*O_(WRONLY|RDWR|TRUNC)|creat\(.*/termux/\.selected\"|truncate\(.*/termux/\.selected\"" "$OUTD/sel.strace" | head -n 3)
+	assert_eq ".selected itself is never opened for writing or truncated" "$w" ""
+	assert_eq ".selected = $AV" "$(selected)" "$AV"
+fi
 finish

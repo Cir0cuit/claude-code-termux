@@ -36,6 +36,8 @@ note() { printf '  .... %s\n' "$*"; }
 ok() { NCHECK=$((NCHECK + 1)); printf '  ok   - %s\n' "$*"; }
 bad() { NCHECK=$((NCHECK + 1)); FAILS=$((FAILS + 1)); printf '  FAIL - %s\n' "$*"; }
 # check DESC CMD... : ok if CMD succeeds (CMD output suppressed)
+# skip DESC: a sub-check that cannot run in this environment (qemu, missing compiler...): visible, counted by run.sh
+skip() { printf '  SKIP - %s\n' "$*"; }
 check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 check_not() { local d=$1; shift; if "$@" >/dev/null 2>&1; then bad "$d"; else ok "$d"; fi; }
 has() { [[ $1 == *"$2"* ]]; }
@@ -85,6 +87,52 @@ run_cap() {
 # show the tail of the last captured log (for diagnosis in the test log)
 show() { sed 's/^/      | /' "${1:-$LASTLOG}" | tail -n "${2:-25}"; }
 
+# ---- environment detection ----------------------------------------------------------------------------------------
+# qemu-user (arm64 image on an x86_64 host): /proc/<pid>/exe of every guest process is the qemu binary and
+# ptrace/strace is not implemented, so in-use detection by exe path and strace-based checks cannot work there.
+CCT_QEMU=0
+case $(readlink "/proc/$$/exe" 2>/dev/null) in *qemu*) CCT_QEMU=1 ;; esac
+is_qemu() { [ "$CCT_QEMU" = 1 ]; }
+QEMU_WHY="qemu-user emulation: /proc/<pid>/exe is the qemu binary and ptrace is not implemented"
+have_strace() { ! is_qemu && command -v strace >/dev/null 2>&1; }
+# sig_ignored N: signal N was already ignored when this script started (bash cannot trap such a signal, and
+# neither can anything started from here). termux-docker's entrypoint does that to some signals when the container
+# has no terminal.
+sig_ignored() {
+	local m
+	m=$(sed -n 's/^SigIgn:[[:space:]]*//p' "/proc/$$/status" 2>/dev/null)
+	[ -n "$m" ] && [ $(((16#$m >> ($1 - 1)) & 1)) = 1 ]
+}
+
+# ---- fake "Claude" binaries (tests/fixtures/fake.c, built on the host, mounted at /fakes) -------------------------
+#   good-<ver> (MODE 4) for 90.0.1-90.0.4, 91.0.1-91.0.3, 92.0.1-92.0.3, 93.0.1-93.0.3; segv 99.0.8; initcrash 99.0.4;
+#   rgsigsys 99.0.3; wrongver 99.0.9; hang 99.0.6; spawncrash 99.0.5 (crashes when BUN_OPTIONS is set);
+#   selfkill 99.0.7 (--version dies of SIGKILL at once); good-99.0.6 (a good build of the version `hang` claims)
+have_fakes() { [ -n "${CCT_FAKES:-}" ] && [ -x "$CCT_FAKES/good-90.0.1" ]; }
+# stage_fake NAME VERSION [MTIME-EPOCH]: put a fake into VERS/VERSION the way Claude's updater does (temp + rename)
+stage_fake() {
+	local tmp=$VERS/$2.tmp.$$.fake
+	mkdir -p "$VERS"
+	cp "$CCT_FAKES/$1" "$tmp" && chmod 755 "$tmp" || return 1
+	[ -z "${3:-}" ] || touch -d "@$3" "$tmp"
+	mv -f "$tmp" "$VERS/$2"
+}
+# gate_running VERSION: a step of the start-up check of VERSION runs right now - the `timeout` that adopt starts
+# for the checked copy exists, so adopt is past copying and waits for the binary. (Matching only the name of the
+# temp copy would also catch cp, chmod and set-interp, which end by themselves.)
+gate_running() { pgrep -f "timeout -s KILL [0-9]+ [^ ]*/\\.${1//./\\.}\\.tmp\\.[0-9]+" >/dev/null 2>&1; }
+# wait_gate VERSION [SECONDS]: wait until gate_running (default 90 s: under qemu adopt needs a while to get there)
+wait_gate() {
+	local end=$((SECONDS + ${2:-90}))
+	while [ "$SECONDS" -lt "$end" ]; do
+		gate_running "$1" && return 0
+		sleep 0.1
+	done
+	return 1
+}
+# bad_field VERSION KEY: a field of RT/VERSION.bad
+bad_field() { sed -n "s/^$2=//p" "$RT/$1.bad" 2>/dev/null | head -n1; }
+
 # ---- product / Termux helpers ------------------------------------------------------------------------------------
 STUB_MARKER='# claude-code-termux launcher stub'
 is_our_stub() { [ -f "$1" ] && [ ! -L "$1" ] && grep -q "^$STUB_MARKER" "$1" 2>/dev/null; }
@@ -107,6 +155,13 @@ newest_pristine() {
 }
 leftover_tmp() { ls -a "$RT" "$VERS" 2>/dev/null | grep -E '\.tmp\.' || true; }
 mirror_binary_gets() { curl -fsS --max-time 10 "$CCT_MIRROR/__stats" 2>/dev/null | sed -n 's/.*"binary_gets": *\([0-9]*\).*/\1/p'; }
+# mirror_stat KEY: a counter of the mirror's /__stats (binary_gets zst_gets plain_gets range_gets faults_fired)
+mirror_stat() { curl -fsS --max-time 10 "$CCT_MIRROR/__stats" 2>/dev/null | sed -n "s/.*\"$1\": *\([0-9]*\).*/\1/p"; }
+# mirror_fault MATCH MODE ARG [COUNT]: arm a fault (drop|flip|slow|status) for GETs whose path ends with MATCH
+mirror_fault() { curl -fsS --max-time 10 "$CCT_MIRROR/__fault?match=$1&mode=$2&arg=$3&count=${4:-1}" >/dev/null; }
+mirror_fault_clear() { curl -fsS --max-time 10 "$CCT_MIRROR/__fault?clear=1" >/dev/null; }
+# the mirror serves the compressed artefact of VERSION for this platform
+mirror_has_zst() { curl -fsS --max-time 10 "$CCT_MIRROR/$1/manifest.zst.json" 2>/dev/null | grep -q "\"$CCT_PLATFORM_T\""; }
 manifest_checksum() { # version platform
 	curl -fsS --max-time 20 "$CCT_MIRROR/$1/manifest.json" | tr -d '\n ' |
 		sed -n "s/.*\"$2\":{[^}]*\"checksum\":\"\([0-9a-f]\{64\}\)\".*/\1/p"

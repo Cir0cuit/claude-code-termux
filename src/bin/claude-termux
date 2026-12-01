@@ -5,7 +5,11 @@
 # The whole file is functions plus one call at the end, so `uninstall` and `self-update` may replace or remove
 # this very file while it runs.
 
+# LAU-3: an exported BASHOPTS must not change how this script globs and matches
+shopt -u nullglob failglob dotglob nocaseglob nocasematch extglob 2>/dev/null
 set -u
+# LAU-4: with POSIXLY_CORRECT the GNU tools stop reading options at the first operand
+unset POSIXLY_CORRECT
 CCT_LIBEXEC='@TERMUX_PREFIX@/libexec/claude-code-termux'
 CCT_TAG=claude-termux
 
@@ -27,7 +31,9 @@ Usage: claude-termux <command>
   status              versions, runtime and launcher health (default)
   doctor              status plus active checks; exit status 1 if a check fails
   repair              redo the runtime setup and launchers, then re-test failed versions
-  use VERSION         switch to a Claude Code version that is on this device
+  use VERSION         switch to a Claude Code version that is on this device and pin it:
+                      newer versions are still downloaded by Claude, but not used
+  unpin               remove the pin; the newest downloaded version is used again
   retry               re-run the start-up check for versions that failed it
   prune               remove old versions that are no longer needed
   self-update         update claude-code-termux itself (not Claude Code: use 'claude update')
@@ -57,16 +63,23 @@ stub_state() {
 }
 
 cmd_status() {
-  local f v sel raw='' line pv state
+  local f v sel raw='' line pv state pin=''
   local -A seen=()
   cct_read_selected
   sel=$CCT_SEL
   if [ -r "$CCT_RT/.selected" ]; then
     IFS= read -r raw < "$CCT_RT/.selected" || true
   fi
+  # pinned = the pin names the version that is selected (anything else is repaired by the next start)
+  cct_read_pin
+  if [ -n "$sel" ] && [ "$CCT_PIN" = "$sel" ]; then
+    pin=$sel
+  fi
 
   echo "claude-code-termux ${CCT_VERSION:-unknown}"
-  if [ -n "$sel" ]; then
+  if [ -n "$pin" ]; then
+    echo "Claude Code: $sel (pinned)"
+  elif [ -n "$sel" ]; then
     echo "Claude Code: $sel"
   elif [ -n "$raw" ]; then
     echo "Claude Code: none runnable (selection '$raw' is broken - run: claude-termux repair)"
@@ -94,7 +107,13 @@ cmd_status() {
     if [ -f "$CCT_RT/$v.bad" ]; then
       line+=", FAILED the start-up check: $(bad_field "$CCT_RT/$v.bad" reason) [$(bad_field "$CCT_RT/$v.bad" date)]"
     elif [ ! -f "$CCT_RT/$v" ]; then
-      line+=', not adopted yet'
+      if [ ! -s "$CCT_VERS/$v" ]; then
+        line+=', download in progress or incomplete'
+      elif [ -n "$pin" ]; then
+        line+=", waiting (pinned to $pin; claude-termux unpin)"
+      else
+        line+=', not adopted yet'
+      fi
     fi
     echo "$line"
   done
@@ -112,10 +131,12 @@ cmd_status() {
   else
     echo "  loader: $CCT_LDSO MISSING"
   fi
-  if cct_preload_ok; then
-    echo "  preload: ok ($CCT_PRELOAD)"
-  else
+  if ! cct_preload_ok; then
     echo '  preload: BROKEN (run: claude-termux repair)'
+  elif [ "${CCT_PRELOAD_MODE:-dual}" = off ]; then
+    echo '  preload: OFF (unloadable on this device)'
+  else
+    echo "  preload: ok ($CCT_PRELOAD)"
   fi
 
   echo 'Launchers:'
@@ -144,12 +165,16 @@ fail() {
 }
 
 cmd_doctor() {
-  local sel f v state out rc free sdk
+  local sel f v state out rc free sdk d preload=0
   local -a pre=()
   cmd_status
   echo 'Checks:'
   cct_read_selected
   sel=$CCT_SEL
+  cct_read_pin
+  if [ -n "$sel" ] && [ "$CCT_PIN" = "$sel" ]; then
+    note "pinned to $sel by 'claude-termux use'; newer versions are not used until: claude-termux unpin"
+  fi
 
   # --- platform
   if cct_is_play_build; then
@@ -179,6 +204,20 @@ cmd_doctor() {
   # --- preload and glue
   if cct_preload_ok; then
     ok 'dual-libc preload links are valid'
+    # DEV-1: valid links are not enough - the Android linker has to load the bionic half
+    if cct_preload_bionic_test; then
+      if [ "${CCT_PRELOAD_MODE:-dual}" = off ]; then
+        warn 'the dual preload is switched off although the Android linker can load it now' 'claude-termux repair'
+      else
+        ok 'the Android linker loads the dual preload'
+        [ "${CLAUDE_TERMUX_PRELOAD:-}" = off ] || preload=1
+      fi
+    elif [ "${CCT_PRELOAD_MODE:-dual}" = off ]; then
+      warn "preload is off: the Android linker cannot load the dual preload: $CCT_PRELOAD_ERR" \
+        'none known for this device; scripts with #!/usr/bin/env or /bin/sh shebangs may fail inside Claude'
+    else
+      fail "the Android linker cannot load the dual preload: $CCT_PRELOAD_ERR" 'claude-termux repair'
+    fi
   else
     fail 'preload links are broken: scripts with #!/usr/bin/env or /bin/sh will fail inside Claude' \
       'claude-termux repair'
@@ -241,9 +280,10 @@ cmd_doctor() {
     else
       fail "claude --version failed ($(cct_status_name "$rc")): ${out%%$'\n'*}" 'claude-termux repair'
     fi
-    # multicall self-exec as the Bash tool's grep/find/rg functions do it (F2-F4)
+    # multicall self-exec as the Bash tool's grep/find/rg functions do it (F2-F4), with the preload the
+    # launcher would use (none when it is off or unloadable: that has its own line above)
     rc=0
-    if cct_preload_ok; then
+    if [ "$preload" = 1 ]; then
       pre=(env "LD_PRELOAD=$CCT_PRELOAD")
     else
       pre=(env -u LD_PRELOAD)
@@ -260,6 +300,26 @@ cmd_doctor() {
         fi
         ;;
     esac
+    # DEV-2: Bun starts one child process, from a private directory like the start-up check does. On
+    # Android 8-10 every spawn depends on Bun's recovery from a blocked system call. Only a crash fails:
+    # the BUN_OPTIONS mechanism may disappear upstream.
+    d=$(mktemp -d "${TMPDIR:-$CCT_PREFIX/tmp}/claude-doctor.XXXXXX" 2>/dev/null) || d=''
+    if [ -n "$d" ] && printf '%s\n' "$CCT_SPAWN_JS" > "$d/spawn.js" 2>/dev/null; then
+      rc=0
+      out=$(
+        cd -- "$d" || exit 125
+        exec "${pre[@]}" "HOME=$d" "CLAUDE_CONFIG_DIR=$d/.claude" "PREFIX=$CCT_PREFIX" \
+          "TERMUX_VERSION=${TERMUX_VERSION:-${TERMUX_APP__VERSION_NAME:-0.118.0}}" \
+          BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2=1 DISABLE_AUTOUPDATER=1 'BUN_OPTIONS=--preload ./spawn.js' \
+          timeout -s KILL 60 "$CCT_RT/$sel" --version 2>&1 < /dev/null
+      ) || rc=$?
+      if cct_crash_like "$rc" "$out"; then
+        fail "Claude Code can start child processes: the test crashed ($(cct_status_name "$rc")); Bash-tool commands and hooks inside Claude will fail"
+      else
+        ok 'Claude Code can start child processes'
+      fi
+    fi
+    [ -z "$d" ] || rm -rf -- "${d:?}"
   fi
   for f in "$CCT_RT"/*.bad; do
     [ -f "$f" ] || continue
@@ -333,6 +393,9 @@ cmd_repair() {
     rc=1
     cct_warn 'runtime glue is incomplete (see: claude-termux doctor)'
   fi
+  # DEV-1: can this device's Android linker load the dual preload? The answer goes into the config
+  # (CCT_PRELOAD_MODE), where the launcher reads it without a fork.
+  cct_preload_decide || true
   if cct_write_config; then
     cct_say 'configuration: ok'
   else
@@ -381,7 +444,7 @@ cmd_repair() {
     return 1
   fi
 
-  if sel=$("$CCT_LIBEXEC/adopt" --retry) && [ -n "$sel" ]; then
+  if sel=$(BASH_ENV='' "$CCT_LIBEXEC/adopt" --retry) && [ -n "$sel" ]; then
     cct_say "Claude Code $sel is ready."
   else
     rc=1
@@ -390,16 +453,36 @@ cmd_repair() {
   return "$rc"
 }
 
+# use VERSION [--force]: select a version that is on this device and pin it (RT/.pinned). While pinned, the
+# launcher never switches to another version, whatever Claude's updater downloads; `unpin` ends that.
 cmd_use() {
   local v=${1:-} sel
-  local -a extra=()
-  [ "${2:-}" != --force ] || extra=(--force)
+  local -a extra=(--pin)
+  case ${2:-} in
+    '') ;;
+    --force) extra+=(--force) ;;
+    *) v='' ;;
+  esac
   if [ -z "$v" ]; then
     cct_err 'usage: claude-termux use VERSION [--force]'
     return 2
   fi
-  if sel=$("$CCT_LIBEXEC/adopt" --select "$v" "${extra[@]}") && [ -n "$sel" ]; then
-    cct_say "now using Claude Code $sel (until Claude's updater installs a newer version)"
+  if sel=$(BASH_ENV='' "$CCT_LIBEXEC/adopt" --select "$v" "${extra[@]}") && [ -n "$sel" ]; then
+    cct_say "now using Claude Code $sel (pinned). Claude's updater may still download newer versions; they are not used until you run: claude-termux unpin"
+    return 0
+  fi
+  return 1
+}
+
+# unpin: remove the pin; the newest version that waited is adopted (start-up check applies), as at any start.
+cmd_unpin() {
+  local sel
+  if [ ! -e "$CCT_RT/.pinned" ]; then
+    cct_say 'not pinned'
+    return 0
+  fi
+  if sel=$(BASH_ENV='' "$CCT_LIBEXEC/adopt" --unpin) && [ -n "$sel" ]; then
+    cct_say "unpinned; now using Claude Code $sel"
     return 0
   fi
   return 1
@@ -407,7 +490,7 @@ cmd_use() {
 
 cmd_retry() {
   local sel
-  if sel=$("$CCT_LIBEXEC/adopt" --retry) && [ -n "$sel" ]; then
+  if sel=$(BASH_ENV='' "$CCT_LIBEXEC/adopt" --retry) && [ -n "$sel" ]; then
     cct_say "using Claude Code $sel"
     return 0
   fi
@@ -415,14 +498,14 @@ cmd_retry() {
 }
 
 cmd_prune() {
-  "$CCT_LIBEXEC/adopt" --prune || return 1
+  BASH_ENV='' "$CCT_LIBEXEC/adopt" --prune || return 1
   cct_say 'pruned.'
 }
 
 # Download the current installer and let it replace our files (--wrapper-only: Claude Code is not touched).
 cmd_self_update() {
   local url=${CLAUDE_TERMUX_INSTALLER_URL:-https://raw.githubusercontent.com/Cir0cuit/claude-code-termux/main/install.sh}
-  local tmp first new rc=0
+  local tmp first last new now rc=0
   tmp=$(mktemp "${TMPDIR:-$CCT_PREFIX/tmp}/claude-code-termux-installer.XXXXXX") || {
     cct_err 'cannot create a temporary file'
     return 1
@@ -440,7 +523,11 @@ cmd_self_update() {
     '#!'*bash*) ;;
     *) first='' ;;
   esac
-  if [ -z "$first" ] || ! grep -qF -- "$CCT_INSTALLER_MARKER" "$tmp" || ! bash -n "$tmp" 2>/dev/null; then
+  # INS-8: the installer is functions plus the call `cct_run` on its last line. Without that line (a file cut
+  # at a line boundary) it would run nothing and still exit 0.
+  last=$(tail -n 1 -- "$tmp" 2>/dev/null) || last=''
+  if [ -z "$first" ] || [ "$last" != cct_run ] || ! grep -qF -- "$CCT_INSTALLER_MARKER" "$tmp" ||
+    ! bash -n "$tmp" 2>/dev/null; then
     rm -f -- "$tmp"
     cct_err 'the downloaded file is not a valid claude-code-termux installer; nothing was changed'
     return 1
@@ -449,6 +536,17 @@ cmd_self_update() {
   cct_say "installing claude-code-termux ${new:-?} (was ${CCT_VERSION:-?})"
   bash "$tmp" --wrapper-only < /dev/null || rc=$?
   rm -f -- "$tmp"
+  if [ "$rc" -eq 0 ] && [ -n "$new" ]; then
+    # believe the result, not the exit status: the files on disk must be the announced version now
+    now=''
+    if [ -r "$CCT_LIBEXEC/VERSION" ]; then
+      IFS= read -r now < "$CCT_LIBEXEC/VERSION" || true
+    fi
+    if [ "$now" != "$new" ]; then
+      cct_err "the update did not take effect: claude-code-termux ${now:-?} is installed, $new was expected. Run the installer by hand: bash install.sh --wrapper-only"
+      rc=1
+    fi
+  fi
   return "$rc"
 }
 
@@ -486,6 +584,7 @@ main() {
     doctor) cmd_doctor ;;
     repair) cmd_repair ;;
     use) cmd_use "$@" ;;
+    unpin) cmd_unpin ;;
     retry) cmd_retry ;;
     prune) cmd_prune ;;
     self-update) cmd_self_update ;;

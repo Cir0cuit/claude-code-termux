@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-register T09 "uninstall / --purge leave no files of ours, keep ~/.claude*, reinstall works" default
+register T09 "uninstall / --purge leave no files of ours (also after killed runs), keep ~/.claude*, reinstall works" default
 test_T09() {
 	require_product || return 1
 	need_base || return 1

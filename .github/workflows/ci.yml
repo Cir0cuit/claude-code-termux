@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       tests:
-        description: Test ids for tests/run.sh, space separated (empty = the default set; T13 needs qemu)
+        description: Arguments for tests/run.sh, e.g. test ids (empty = the default set; T13 / --arch aarch64 use qemu; T15 needs pyte)
         type: string
         default: ''
 
@@ -47,25 +47,83 @@ jobs:
       - name: install.sh parses
         run: bash -n install.sh
 
+  # The Docker suite without the tests tagged "network" (tests/run.sh --offline): every install comes from the
+  # suite's local release mirror, Claude's own updater is not asked to download anything. The release files the
+  # mirror serves are cached, keyed on the upstream version strings the suite will resolve.
+  integration-offline:
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Upstream release versions (cache key)
+        id: upstream
+        run: |
+          base=https://downloads.claude.ai/claude-code-releases
+          latest=$(curl -fsSL --retry 3 --max-time 20 "$base/latest" || echo unknown)
+          stable=$(curl -fsSL --retry 3 --max-time 20 "$base/stable" || echo unknown)
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Claude Code release files
+        uses: actions/cache@v4
+        with:
+          path: tests/.cache/downloads
+          key: claude-releases-${{ steps.upstream.outputs.latest }}-${{ steps.upstream.outputs.stable }}
+          restore-keys: claude-releases-
+
+      - name: tests/run.sh --offline
+        run: bash tests/run.sh --offline
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-offline
+          include-hidden-files: true
+          if-no-files-found: warn
+          path: |
+            tests/.out/
+            !tests/.out/latest
+
   integration:
     if: github.event_name == 'workflow_dispatch' && inputs.integration
     needs: lint
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up QEMU (aarch64 tests)
-        if: contains(inputs.tests, '13')
+        if: contains(inputs.tests, '13') || contains(inputs.tests, 'aarch64')
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
+
+      - name: Cache Claude Code release files
+        uses: actions/cache@v4
+        with:
+          path: tests/.cache/downloads
+          key: claude-releases-${{ github.run_id }}
+          restore-keys: claude-releases-
+
+      - name: Python for the T15 driver
+        if: contains(inputs.tests, '15')
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Python module pyte (T15, interactive TUI)
+        if: contains(inputs.tests, '15')
+        run: python3 -m pip install pyte
 
       - name: tests/run.sh
         env:
           TESTS: ${{ inputs.tests }}
         run: |
-          # shellcheck disable=SC2086 # TESTS is a space-separated list of test ids
+          # shellcheck disable=SC2086 # TESTS is a space-separated list of test ids (and options such as --arch aarch64)
           bash tests/run.sh $TESTS
 
       - name: Upload test logs
@@ -73,5 +131,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-logs
-          path: tests/.out/
-          if-no-files-found: ignore
+          include-hidden-files: true
+          if-no-files-found: warn
+          path: |
+            tests/.out/
+            !tests/.out/latest

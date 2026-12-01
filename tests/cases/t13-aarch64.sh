@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-register T13 "aarch64 (qemu) smoke: T01 + T02 on the arm64 Termux image (slow)" extra
+register T13 "aarch64 (qemu) smoke: T01 + T02 on the arm64 Termux image (slow)" extra network
 test_T13() {
 	if ! docker run --rm --platform linux/arm64 --entrypoint /system/bin/true "$(pristine_image aarch64)" >/dev/null 2>&1; then
 		ensure_pristine aarch64 >/dev/null 2>&1

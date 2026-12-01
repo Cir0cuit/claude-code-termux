@@ -12,16 +12,21 @@ HPID=$!
 for _ in $(seq 300); do [ -s "$OUTD/ready" ] && break; sleep 0.2; done
 check "holder process started" test -s "$OUTD/ready"
 CPID=$(cat "$OUTD/ready" 2>/dev/null)
-assert_eq "holder runs the runnable copy" "$(readlink "/proc/$CPID/exe" 2>/dev/null)" "$RT/$OLDV"
+if is_qemu; then
+	# prune recognises a live copy by /proc/<pid>/exe, which is the qemu binary here: the in-use checks cannot hold
+	skip "holder runs the runnable copy, in-use copy kept through adoption and prune ($QEMU_WHY)"
+else
+	assert_eq "holder runs the runnable copy" "$(readlink "/proc/$CPID/exe" 2>/dev/null)" "$RT/$OLDV"
+fi
 
 section "update to $NEWV while $OLDV runs"
 check "stage versions/$NEWV" stage_version "$NEWV"
 run_cap l1 claude --version
 assert_contains "new launch runs $NEWV" "$SOUT" "$NEWV (Claude Code)"
-check "in-use runnable copy $OLDV kept" test -x "$RT/$OLDV"
+is_qemu || check "in-use runnable copy $OLDV kept" test -x "$RT/$OLDV"
 check_not "old pristine $OLDV pruned (not in use by path)" test -e "$VERS/$OLDV"
 run_cap prune claude-termux prune
-check "explicit prune keeps the in-use copy" test -x "$RT/$OLDV"
+is_qemu || check "explicit prune keeps the in-use copy" test -x "$RT/$OLDV"
 assert_eq "holder still alive" "$(kill -0 "$CPID" 2>/dev/null && echo yes)" yes
 
 section "old process exits"

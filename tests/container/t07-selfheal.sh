@@ -1,5 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# T07: launcher self-heal (SPEC section 4) and `claude-termux repair`.
+# T07: launcher self-heal (SPEC section 4) and `claude-termux repair`; a dual preload that the Android linker
+# cannot load is switched off instead of being blamed on Claude (DEV-1, FIXES A5).
 . /t/container/lib.sh
 CUR=$(current_version)
 load_config
@@ -95,4 +96,69 @@ if [ -n "$C_LDSO" ] && [ -e "$C_LDSO" ]; then
 else
 	bad "CCT_LDSO from config not found ('$C_LDSO')"
 fi
+
+# DEV-1 / A5: valid links are not enough - the Android linker has to load the bionic half of the dual preload.
+# Simulated with a library the bionic linker cannot link (the glibc termux-exec) in place of the bionic one.
+section "the Android linker cannot load the dual preload (DEV-1, A5)"
+unset LD_PRELOAD # this shell's own children would otherwise preload the unloadable library themselves
+DUAL="$LIBEXEC/preload/\$LIB/libtermux-exec.so"
+BIONIC=$(readlink -f "$BL")
+cfg_mode() { sed -n "s/^CCT_PRELOAD_MODE=//p" "$LIBEXEC/config"; }
+assert_eq "config before: CCT_PRELOAD_MODE='dual'" "$(cfg_mode)" "'dual'"
+cp -p "$BIONIC" "$HOME/bionic-termux-exec.bak"
+cp "$P/glibc/lib/libtermux-exec.so" "$BIONIC.cct-test" && mv -f "$BIONIC.cct-test" "$BIONIC"
+run_cap u-control env "LD_PRELOAD=$DUAL" "$P/bin/true"
+assert_rc_nonzero "control: a bionic program does not start with the dual preload now"
+run_cap u-doctor claude-termux doctor
+show "$LASTLOG" 30
+assert_rc "doctor exits 1" 1
+assert_contains "doctor: FAIL the Android linker cannot load the dual preload: <linker message>" "$OUT" \
+	"FAIL  the Android linker cannot load the dual preload: " "fix: claude-termux repair"
+assert_not_contains "doctor does not blame Claude's search tool or child processes" "$OUT" "FAIL  embedded search tool" "FAIL  Claude Code can start"
+# the start-up check (here: retry = check of the current copy) must not blame the Claude version
+run_cap u-retry claude-termux retry
+show "$LASTLOG" 6
+assert_rc "retry exits 0" 0
+assert_contains "retry: still using $CUR" "$SOUT" "using Claude Code $CUR"
+assert_contains "the start-up check says why it runs without the preload" "$SERR" \
+	"claude: warning: the Android linker cannot load the dual preload (" "); checking Claude Code $CUR without it - run: claude-termux repair"
+assert_eq "no .bad marker: a preload problem is never blamed on a Claude version" "$(ls "$RT" | grep '\.bad$')" ""
+run_cap u-repair claude-termux repair
+show "$LASTLOG" 10
+assert_rc "repair exits 0" 0
+assert_contains "repair warns and switches the preload off" "$SERR" \
+	"claude-termux: warning: this device's Android linker cannot load the dual preload (" \
+	"); Claude Code will run without termux-exec: scripts with #!/usr/bin/env or /bin/sh shebangs may fail inside Claude"
+assert_eq "config: CCT_PRELOAD_MODE='off'" "$(cfg_mode)" "'off'"
+run_cap u-status claude-termux status
+assert_contains "status: preload: OFF (unloadable on this device)" "$OUT" "preload: OFF (unloadable on this device)"
+spawn_probe u-spawn
+assert_contains "claude works with the preload off" "$SOUT" "$CUR"
+for c in bash coreutils bash-grandchild; do check "bionic child '$c' works (no unloadable LD_PRELOAD handed down)" spawn_ok "$c"; done
+run_cap u-env env BUN_OPTIONS="--preload /t/container/js/env-probe.js" claude --version
+assert_eq "the launcher exports no LD_PRELOAD while the mode is off" "$(probe_get LD_PRELOAD)" "<unset>"
+run_cap u-doctor2 claude-termux doctor
+assert_rc "doctor exits 0 once the mode is off (a warning, nothing to repair)" 0
+assert_contains "doctor: WARN preload is off" "$OUT" "WARN  preload is off: the Android linker cannot load the dual preload: "
+run_cap u-wrapper bash /repo/install.sh --wrapper-only
+assert_rc "install.sh --wrapper-only exits 0" 0
+assert_contains "the installer prints the same warning" "$SERR" "this device's Android linker cannot load the dual preload ("
+assert_eq "and keeps CCT_PRELOAD_MODE='off'" "$(cfg_mode)" "'off'"
+# the library is fine again (e.g. termux-exec was reinstalled)
+cp -p "$HOME/bionic-termux-exec.bak" "$BIONIC.cct-test" && mv -f "$BIONIC.cct-test" "$BIONIC"
+run_cap u-doctor3 claude-termux doctor
+assert_contains "doctor: the preload is switched off although it loads now" "$OUT" \
+	"WARN  the dual preload is switched off although the Android linker can load it now"
+run_cap u-repair2 claude-termux repair
+assert_rc "repair exits 0" 0
+assert_not_contains "repair: no preload warning any more" "$SERR" "cannot load the dual preload"
+assert_eq "config: CCT_PRELOAD_MODE='dual' again" "$(cfg_mode)" "'dual'"
+run_cap u-status2 claude-termux status
+assert_contains "status: preload: ok" "$OUT" "preload: ok ("
+[ "${CCT_PHONE_ENV:-1}" = 1 ] && phone_env
+run_cap u-env2 env BUN_OPTIONS="--preload /t/container/js/env-probe.js" claude --version
+assert_eq "the dual preload is exported again" "$(probe_get LD_PRELOAD)" "$DUAL"
+run_cap u-doctor4 claude-termux doctor
+assert_rc "doctor exits 0" 0
+assert_contains "doctor: the Android linker loads the dual preload" "$OUT" "ok    the Android linker loads the dual preload"
 finish

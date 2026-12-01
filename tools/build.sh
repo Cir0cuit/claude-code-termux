@@ -150,6 +150,23 @@ new=''
 trap 'rm -f "$tmp" ${new:+"$new"}' EXIT
 generate > "$tmp"
 bash -n "$tmp" || die 'the generated installer is not valid bash'
+# What the installed tools rely on: `claude-termux self-update` only runs a file whose last line is exactly
+# the call `cct_run`, and `sh install.sh` must reach the "needs bash" guard before any bash-only syntax.
+[ "$(tail -n 1 "$tmp")" = cct_run ] || die 'the last line of the generated installer is not "cct_run"'
+first=$(grep -m 1 -v -E '^[[:space:]]*(#|$)' "$tmp")
+# shellcheck disable=SC2016 # the literal text of that line
+case $first in
+  'if [ -z "${BASH_VERSION:-}" ]; then') ;;
+  *) die "the first command of the installer must be the POSIX 'needs bash' guard, found: $first" ;;
+esac
+if command -v dash > /dev/null 2>&1; then
+  # dash must get as far as the guard: it prints the hint and exits 1
+  hint=$(dash "$tmp" 2>&1) && die 'dash ran the installer without stopping at the guard'
+  case $hint in
+    'claude-termux: this installer needs bash.'*) ;;
+    *) die "dash does not reach the 'needs bash' guard: $hint" ;;
+  esac
+fi
 
 if [ "$check" = 1 ]; then
   if [ -f "$out" ] && cmp -s "$tmp" "$out"; then

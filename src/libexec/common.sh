@@ -18,6 +18,10 @@ CCT_LOG_NAME='claude-code-termux.log' # in $TMPDIR: output of apt and `claude in
 CCT_VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.+_-]+)?$'
 # G5: termux-exec-glibc rewrites /bin/X and /usr/bin/X to $PREFIX/glibc/bin/X; these names get a link to bionic.
 CCT_GLUE_BINS=(sh bash env dash zsh fish python python3 node perl ruby)
+# DEV-2: the spawn probe of the start-up check and of the doctor. Bun loads it through
+# BUN_OPTIONS="--preload ./spawn.js" (a relative path on purpose: with an absolute one Bun walks up to "/",
+# which an Android app may not read) and has to start one child process.
+CCT_SPAWN_JS='const r=Bun.spawnSync([process.env.PREFIX+"/bin/true"]);process.exit(r.exitCode===0?0:97)'
 
 # ---------------------------------------------------------------------------------------------------------
 # messages
@@ -44,8 +48,11 @@ cct_err() {
 # configuration and paths
 
 cct_load_config() {
-  # shellcheck source=/dev/null
-  . "$CCT_LIBEXEC/config" 2>/dev/null || true
+  CCT_PRELOAD_MODE=dual # a config without the line means dual; an inherited environment value never counts
+  if [ -r "$CCT_LIBEXEC/config" ]; then
+    # shellcheck source=/dev/null
+    . "$CCT_LIBEXEC/config" 2>/dev/null || true
+  fi
   if [ -z "${CCT_PREFIX:-}" ] || [ -z "${CCT_LDSO:-}" ] || [ -z "${CCT_ARCH:-}" ]; then
     cct_err "$CCT_LIBEXEC/config is missing or damaged - re-run the claude-code-termux installer"
     return 1
@@ -84,6 +91,19 @@ cct_read_selected() {
   fi
   if cct_is_version "$s" && [ -f "$CCT_RT/$s" ] && [ -x "$CCT_RT/$s" ]; then
     CCT_SEL=$s
+  fi
+  return 0
+}
+
+# CCT_PIN = the version pinned by `claude-termux use` (RT/.pinned, one line), else empty.
+cct_read_pin() {
+  local s=''
+  CCT_PIN=''
+  if [ -f "$CCT_RT/.pinned" ] && [ -r "$CCT_RT/.pinned" ]; then
+    IFS= read -r s < "$CCT_RT/.pinned" || true
+  fi
+  if cct_is_version "$s"; then
+    CCT_PIN=$s
   fi
   return 0
 }
@@ -134,8 +154,15 @@ cct_write_config() {
     printf 'CCT_LDSO=%s\n' "$(cct_sq "$CCT_LDSO")"
     printf 'CCT_USER=%s\n' "$(cct_sq "${CCT_USER:-}")"
     printf 'CCT_VERSION=%s\n' "$(cct_sq "${CCT_VERSION:-unknown}")"
+    # DEV-1: 'off' = this device's Android linker cannot load the dual preload (decided by cct_preload_decide)
+    if [ "${CCT_PRELOAD_MODE:-dual}" = off ]; then
+      printf "CCT_PRELOAD_MODE='off'\n"
+    else
+      printf "CCT_PRELOAD_MODE='dual'\n"
+    fi
   } > "$t" 2>/dev/null || { rm -f -- "$t"; return 1; }
-  if chmod 644 -- "$t" && mv -f -- "$t" "$CCT_LIBEXEC/config"; then
+  # LAU-4: never `chmod MODE -- FILE` - with POSIXLY_CORRECT GNU getopt takes the "--" after an operand as a file
+  if chmod 644 "$t" && mv -f -- "$t" "$CCT_LIBEXEC/config"; then
     return 0
   fi
   rm -f -- "$t"
@@ -149,7 +176,7 @@ cct_install_file() {
   base=${dst##*/}
   t="$dir/.$base.tmp.$$"
   mkdir -p -- "$dir" 2>/dev/null || return 1
-  if cp -- "$src" "$t" 2>/dev/null && chmod "$mode" -- "$t" && mv -T -f -- "$t" "$dst"; then
+  if cp -- "$src" "$t" 2>/dev/null && chmod "$mode" "$t" && mv -T -f -- "$t" "$dst"; then
     return 0
   fi
   rm -f -- "$t"
@@ -177,9 +204,14 @@ cct_symlink() {
 # ---------------------------------------------------------------------------------------------------------
 # launcher stubs
 
+# The stub is a POSIX sh script (dash: no start-up files). LAU-3: the launcher is bash, and a non-interactive
+# bash sources $BASH_ENV, whose output would land in front of Claude's own stdout. The stub therefore moves
+# BASH_ENV aside; the launcher puts it back right before it execs Claude.
 cct_stub_text() {
-  printf '#!%s/bin/sh\n%s (managed by claude-termux; do not edit)\nexec "%s/libexec/claude-code-termux/launcher" "$@"\n' \
-    "$CCT_PREFIX" "$CCT_STUB_MARKER" "$CCT_PREFIX"
+  printf '#!%s/bin/sh\n%s (managed by claude-termux; do not edit)\n' "$CCT_PREFIX" "$CCT_STUB_MARKER"
+  # shellcheck disable=SC2016 # the stub's own variables
+  printf '%s\n' 'if [ -n "${BASH_ENV+x}" ]; then CCT_SAVED_BASH_ENV=$BASH_ENV; export CCT_SAVED_BASH_ENV; unset BASH_ENV; else unset CCT_SAVED_BASH_ENV; fi'
+  printf 'exec "%s/libexec/claude-code-termux/launcher" "$@"\n' "$CCT_PREFIX"
 }
 
 # True for a regular file (not a symlink) that carries our marker line.
@@ -198,7 +230,7 @@ cct_install_stub() {
   if [ -d "$dst" ] && [ ! -L "$dst" ]; then
     return 1
   fi
-  if cct_stub_text > "$t" 2>/dev/null && chmod 755 -- "$t" && mv -T -f -- "$t" "$dst"; then
+  if cct_stub_text > "$t" 2>/dev/null && chmod 755 "$t" && mv -T -f -- "$t" "$dst"; then
     return 0
   fi
   rm -f -- "$t"
@@ -291,6 +323,50 @@ cct_preload_ok() {
   [ -e "$CCT_PRELOAD_DIR/\$LIB/libtermux-exec.so" ] && [ -e "$CCT_PRELOAD_DIR/lib/libtermux-exec.so" ]
 }
 
+# DEV-1: does this device's Android linker load the bionic half of the dual preload? A linker that expands or
+# rejects "$LIB" (AOSP 8-17 does not; vendor linkers cannot be read) fails every bionic program started with it
+# ("CANNOT LINK EXECUTABLE"). One fork: the subshell execs a bionic program with the dual preload.
+# Sets CCT_PRELOAD_ERR to the first line of the linker's message (empty on success).
+cct_preload_bionic_test() {
+  local rc=0
+  if [ -x "$CCT_PREFIX/bin/true" ]; then
+    CCT_PRELOAD_ERR=$(LD_PRELOAD=$CCT_PRELOAD exec "$CCT_PREFIX/bin/true" 2>&1 < /dev/null) || rc=$?
+  else
+    # no coreutils `true`?! The stub's own interpreter is a bionic program that must exist.
+    CCT_PRELOAD_ERR=$(LD_PRELOAD=$CCT_PRELOAD exec "$CCT_PREFIX/bin/sh" -c : 2>&1 < /dev/null) || rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    CCT_PRELOAD_ERR=''
+    return 0
+  fi
+  CCT_PRELOAD_ERR=${CCT_PRELOAD_ERR%%$'\n'*}
+  [ -n "$CCT_PRELOAD_ERR" ] || CCT_PRELOAD_ERR="$(cct_status_name "$rc")"
+  return 1
+}
+
+# Decides CCT_PRELOAD_MODE for the config (installer step_glue, `claude-termux repair`); call it after cct_glue.
+# Returns 1 only when the links themselves are missing (then the mode is left alone).
+cct_preload_decide() {
+  cct_preload_ok || return 1
+  if cct_preload_bionic_test; then
+    CCT_PRELOAD_MODE=dual
+  else
+    CCT_PRELOAD_MODE=off
+    cct_warn "this device's Android linker cannot load the dual preload ($CCT_PRELOAD_ERR); Claude Code will run without termux-exec: scripts with #!/usr/bin/env or /bin/sh shebangs may fail inside Claude"
+  fi
+  return 0
+}
+
+# True when the dual preload may be handed to a process: links valid, not switched off, loadable by bionic.
+# One fork (the bionic test). CCT_PRELOAD_ERR is set when the test itself failed.
+cct_preload_usable() {
+  CCT_PRELOAD_ERR=''
+  cct_preload_ok || return 1
+  [ "${CCT_PRELOAD_MODE:-dual}" != off ] || return 1
+  [ "${CLAUDE_TERMUX_PRELOAD:-}" != off ] || return 1
+  cct_preload_bionic_test
+}
+
 # Glue + ~/.local/bin/claude. Quiet when everything is fine; one warning per thing it could not fix.
 # cct_heal quiet: say nothing about a broken preload (the launcher prints its own line about it).
 cct_heal() {
@@ -348,7 +424,8 @@ cct_path_owned() {
 cct_loader_test() {
   CCT_LOADER_RC=0
   # G6: a bionic preload must never reach a glibc program
-  CCT_LOADER_OUT=$(env -u LD_PRELOAD timeout -s KILL 30 "$CCT_LDSO" --version 2>&1 < /dev/null) || CCT_LOADER_RC=$?
+  # --foreground: no process group of its own, so a Ctrl-C reaches the test (LAU-2)
+  CCT_LOADER_OUT=$(env -u LD_PRELOAD timeout --foreground -s KILL 30 "$CCT_LDSO" --version 2>&1 < /dev/null) || CCT_LOADER_RC=$?
   [ "$CCT_LOADER_RC" -eq 0 ]
 }
 
@@ -377,19 +454,63 @@ cct_explain_status() {
   esac
 }
 
+# cct_crash_like STATUS OUTPUT: the process crashed (as opposed to: ended with a normal exit status).
+cct_crash_like() {
+  [ "$1" -lt 126 ] || return 0
+  case $2 in
+    *'Bun has crashed'* | *'panic('* | *'Bad system call'* | *'Segmentation fault'* | *'Illegal instruction'*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 # Free space in KiB on the filesystem holding DIR (prints nothing and fails if unknown).
+# INS-1: Termux's df is Android's toybox behind a termux-tools wrapper; it has no --output. The POSIX format
+# (-P: one line per filesystem, "Available" is the 4th field) works with toybox and with GNU df.
 cct_free_kb() {
-  local out
-  out=$(df -k --output=avail -- "$1" 2>/dev/null) || return 1
+  local out IFS=$' \t\n'
+  local -a f=()
+  out=$(df -Pk -- "$1" 2>/dev/null) || return 1
   out=${out##*$'\n'}
-  out=${out//[[:space:]]/}
-  case $out in '' | *[!0-9]*) return 1 ;; esac
-  printf '%s\n' "$out"
+  read -r -a f <<<"$out" || true
+  case ${f[3]:-} in '' | *[!0-9]*) return 1 ;; esac
+  printf '%s\n' "${f[3]}"
 }
 
 cct_pid_alive() {
   case ${1:-} in '' | *[!0-9]*) return 1 ;; esac
   kill -0 "$1" 2> /dev/null
+}
+
+# REPLY = the start time of process PID (field 22 of /proc/<pid>/stat), empty when unknown. Together with the pid
+# it names one process: a recycled pid - on a phone easily a long-lived shell - has another start time.
+cct_proc_start() {
+  local line=''
+  REPLY=''
+  [ -r "/proc/$1/stat" ] || return 0
+  { IFS= read -r line < "/proc/$1/stat"; } 2> /dev/null || true
+  line=${line##*) } # the command name (field 2) may contain spaces and parentheses
+  # shellcheck disable=SC2086 # split on purpose
+  set -- $line
+  REPLY=${20:-}
+}
+
+# True when the installer's download lock DIR (a directory with a file "pid": the pid, then the holder's start
+# time) is held by a live process other than this one. A pid that is alive but has another start time than the
+# recorded one was recycled: that lock is stale. Sets CCT_LOCK_PID to the recorded pid.
+cct_dl_lock_held() {
+  local pid='' start=''
+  CCT_LOCK_PID=''
+  if [ -r "$1/pid" ]; then
+    { IFS= read -r pid && IFS= read -r start; } 2> /dev/null < "$1/pid" || true
+  fi
+  CCT_LOCK_PID=$pid
+  cct_pid_alive "$pid" || return 1
+  [ "$pid" != "$$" ] || return 1
+  [ -n "$start" ] || return 0
+  cct_proc_start "$pid"
+  [ -z "$REPLY" ] || [ "$start" = "$REPLY" ]
 }
 
 # E6: the Google-Play build has no glibc repository and cannot exec app-data ELF files directly.
@@ -440,6 +561,25 @@ cct_apt() {
     -o DPkg::Lock::Timeout=300 "$@" < /dev/null >> "${CCT_LOG:-/dev/null}" 2>&1
 }
 
+# INS-5: `apt-get update` exits 0 even when every source failed, so its output decides too.
+cct_apt_update() {
+  local out rc=0
+  out=$(DEBIAN_FRONTEND=noninteractive apt-get -y -q -o DPkg::Lock::Timeout=300 update 2>&1 < /dev/null) || rc=$?
+  printf '%s\n' "$out" >> "${CCT_LOG:-/dev/null}" 2>/dev/null || true
+  [ "$rc" -eq 0 ] || return 1
+  case $out in
+    *'Failed to fetch'* | *'Some index files failed to download'*) return 1 ;;
+  esac
+  return 0
+}
+
+# Package lists: apt first; when that fails (a dead or retired mirror in sources.list) `pkg update` lets Termux
+# pick a live mirror. Returns 1 when both failed.
+cct_update_lists() {
+  cct_apt_update && return 0
+  pkg update -y < /dev/null >> "${CCT_LOG:-/dev/null}" 2>&1
+}
+
 # Installs what is missing of: glibc, termux-exec-glibc (from glibc-repo, without Recommends: G1), termux-exec,
 # curl. Does nothing (no network, no apt) when everything is installed. Returns 1 with a message on failure.
 cct_install_deps() {
@@ -468,16 +608,18 @@ cct_install_deps() {
   fi
 
   cct_say "Updating package lists..."
-  if ! cct_apt update; then
-    # a dead mirror in sources.list: let Termux pick another one
-    if ! pkg update -y < /dev/null >> "${CCT_LOG:-/dev/null}" 2>&1; then
-      cct_warn "could not update the package lists; trying to install anyway"
-    fi
+  if ! cct_update_lists; then
+    cct_warn "could not update the package lists; trying to install anyway"
   fi
   if [ "${#runtime[@]}" -gt 0 ]; then
     if ! apt-cache show glibc > /dev/null 2>&1; then
       cct_say "Enabling the Termux glibc repository (glibc-repo)..."
-      if ! cct_apt install glibc-repo || ! cct_apt update; then
+      if ! cct_apt install glibc-repo; then
+        cct_err "could not enable the Termux glibc repository (package glibc-repo)"
+        return 1
+      fi
+      # the repository's own index: same rule (a failed fetch does not show in apt's exit status)
+      if ! cct_update_lists || ! apt-cache show glibc > /dev/null 2>&1; then
         cct_err "could not enable the Termux glibc repository (package glibc-repo)"
         return 1
       fi
@@ -501,15 +643,77 @@ cct_install_deps() {
 # ---------------------------------------------------------------------------------------------------------
 # uninstall (shared by `claude-termux uninstall` and `install.sh --uninstall`)
 
+# NEW-6: what killed runs of ours left in the temp directory DIR (nothing ever cleans $PREFIX/tmp on Android):
+#   claude-code-termux.XXXXXX            stage directory of an installer (SIGKILL, or a hang-up at a bad moment)
+#   claude-gate.<pid>.XXXXXX             private HOME of a start-up check whose adopt (process <pid>) is gone
+#   claude-doctor.XXXXXX                 private directory of the doctor's spawn check
+#   claude-code-termux-installer.XXXXXX  download of `claude-termux self-update`
+# The names alone do not prove that a directory is ours (mktemp's six characters could be a word): a stage
+# directory is removed when it holds the embedded files, a doctor directory when it holds the probe, both when
+# they are empty. The stage directory of the installer that runs this uninstall is left to its own EXIT trap.
+cct_clean_temps() {
+  local base=${1%/} f pid
+  if [ -z "$base" ] || [ ! -d "$base" ]; then
+    return 0
+  fi
+  for f in "$base"/claude-code-termux.??????; do
+    if [ ! -d "$f" ] || [ -L "$f" ] || [ "$f" = "${STAGE:-}" ]; then
+      continue
+    fi
+    if [ -e "$f/launcher.orig" ]; then
+      rm -rf -- "$f" && cct_say "removed $f"
+    else
+      rmdir -- "$f" 2> /dev/null && cct_say "removed $f"
+    fi
+  done
+  for f in "$base"/claude-gate.*.??????; do
+    if [ ! -d "$f" ] || [ -L "$f" ]; then
+      continue
+    fi
+    pid=${f##*/claude-gate.}
+    pid=${pid%%.*}
+    case $pid in '' | *[!0-9]*) continue ;; esac
+    if cct_pid_alive "$pid"; then
+      continue
+    fi
+    rm -rf -- "$f" && cct_say "removed $f"
+  done
+  for f in "$base"/claude-doctor.??????; do
+    if [ ! -d "$f" ] || [ -L "$f" ]; then
+      continue
+    fi
+    if [ -e "$f/spawn.js" ]; then
+      rm -rf -- "$f" && cct_say "removed $f"
+    else
+      rmdir -- "$f" 2> /dev/null && cct_say "removed $f"
+    fi
+  done
+  for f in "$base"/claude-code-termux-installer.??????; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      rm -f -- "$f" && cct_say "removed $f"
+    fi
+  done
+  return 0
+}
+
 # cct_uninstall [1]   (1 = purge: also Claude's pristine binaries, staging and locks)
-# Never touches ~/.claude, ~/.claude.json or the glibc packages.
+# Never touches ~/.claude (except our own partial downloads), ~/.claude.json or the glibc packages.
+# SEC-2: nothing is removed below a relative XDG_* value, and with purge only what Claude's updater and we own
+# is removed - never a directory as a whole that the user may share with something else.
 cct_uninstall() {
-  local purge=${1:-0} f d
+  local purge=${1:-0} f d n data_ok=1 var def sub
   cct_paths
   if [ -z "${HOME:-}" ] || [ -z "${CCT_PREFIX:-}" ]; then
     cct_err "HOME or PREFIX is not set; nothing removed"
     return 1
   fi
+  case ${XDG_DATA_HOME:-/} in
+    /*) ;;
+    *)
+      data_ok=0
+      cct_say "skipped XDG_DATA_HOME (not an absolute path)"
+      ;;
+  esac
 
   # launcher stubs: only ours; put back what the installer moved aside
   for f in "$CCT_PREFIX/bin/claude" "$HOME/.local/bin/claude"; do
@@ -534,30 +738,89 @@ cct_uninstall() {
 
   cct_unglue
 
-  # runnable copies, selection, markers, lock
-  case $CCT_RT in
-    */claude/versions/termux)
-      if [ -d "$CCT_RT" ] && [ ! -L "$CCT_RT" ]; then
-        rm -rf -- "$CCT_RT" && cct_say "removed $CCT_RT"
-      fi
-      ;;
-  esac
-
-  if [ "$purge" = 1 ]; then
-    case $CCT_VERS in
-      */claude/versions)
-        if [ -d "$CCT_VERS" ] && [ ! -L "$CCT_VERS" ]; then
-          rm -rf -- "$CCT_VERS" && cct_say "removed $CCT_VERS"
+  # runnable copies, selection, pin, markers, lock: the directory is ours alone
+  if [ "$data_ok" = 1 ]; then
+    case $CCT_RT in
+      */claude/versions/termux)
+        if [ -d "$CCT_RT" ] && [ ! -L "$CCT_RT" ]; then
+          rm -rf -- "$CCT_RT" && cct_say "removed $CCT_RT"
         fi
-        rmdir -- "${CCT_VERS%/versions}" 2> /dev/null || true
         ;;
     esac
-    # U1: staging and locks of Claude's updater
-    d=${XDG_CACHE_HOME:-}
-    case $d in /*) ;; *) d=$HOME/.cache ;; esac
-    for f in "$d/claude" "${XDG_STATE_HOME:-$HOME/.local/state}/claude"; do
+  fi
+
+  # our own partial downloads and their lock (INS-4); nothing else under ~/.claude
+  d=$HOME/.claude/downloads
+  for f in "$d"/cct-*; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      rm -f -- "$f" && cct_say "removed $f"
+    fi
+  done
+  # a stolen lock that its thief (a killed installer) did not get to delete
+  for f in "$d"/cct.lock.stale.*; do
+    if [ -d "$f" ] && [ ! -L "$f" ]; then
+      rm -rf -- "$f" || true
+    fi
+  done
+  # NEW-6: "held" as the installer itself judges it - a recorded pid that now belongs to another process (its
+  # start time differs) is not a running installer
+  f=$d/cct.lock
+  if [ -d "$f" ] && [ ! -L "$f" ]; then
+    if cct_dl_lock_held "$f"; then
+      cct_say "left $f alone (an installer is running, process $CCT_LOCK_PID)"
+    else
+      rm -rf -- "$f" || true
+    fi
+  fi
+
+  if [ "$purge" = 1 ]; then
+    # versions/: the version-named files and unfinished downloads (*.tmp.*) of Claude's updater
+    if [ "$data_ok" = 1 ]; then
+      case $CCT_VERS in
+        */claude/versions)
+          if [ -d "$CCT_VERS" ] && [ ! -L "$CCT_VERS" ]; then
+            for f in "$CCT_VERS"/*; do
+              if [ ! -f "$f" ] || [ -L "$f" ]; then
+                continue
+              fi
+              n=${f##*/}
+              case $n in
+                *.tmp.*) rm -f -- "$f" || true ;;
+                *) ! cct_is_version "$n" || rm -f -- "$f" || true ;;
+              esac
+            done
+            if rmdir -- "$CCT_VERS" 2> /dev/null; then
+              cct_say "removed $CCT_VERS"
+              rmdir -- "${CCT_VERS%/versions}" 2> /dev/null || true
+            else
+              cct_say "kept $CCT_VERS (it contains files that are not Claude Code versions)"
+            fi
+          fi
+          ;;
+      esac
+    fi
+    # U1: staging and locks of Claude's updater - those two subdirectories only
+    for var in XDG_CACHE_HOME:.cache:staging XDG_STATE_HOME:.local/state:locks; do
+      sub=${var##*:}
+      def=${var#*:}
+      def=${def%%:*}
+      var=${var%%:*}
+      d=${!var:-}
+      case $d in
+        '') d=$HOME/$def ;;
+        /*) ;;
+        *)
+          cct_say "skipped $var (not an absolute path)"
+          continue
+          ;;
+      esac
+      f=${d%/}/claude/$sub
       if [ -d "$f" ] && [ ! -L "$f" ]; then
-        rm -rf -- "$f" && cct_say "removed $f"
+        if rm -rf -- "$f"; then
+          cct_say "removed $f"
+          # the parent only if it was the updater's alone
+          rmdir -- "${d%/}/claude" 2> /dev/null || true
+        fi
       fi
     done
   fi
@@ -571,6 +834,10 @@ cct_uninstall() {
   esac
   rmdir -- "$HOME/.local/bin" 2> /dev/null || true
   rm -f -- "${TMPDIR:-$CCT_PREFIX/tmp}/$CCT_LOG_NAME" "$CCT_PREFIX/tmp/$CCT_LOG_NAME" 2> /dev/null || true
+  cct_clean_temps "$CCT_PREFIX/tmp"
+  if [ -n "${TMPDIR:-}" ] && [ "${TMPDIR%/}" != "$CCT_PREFIX/tmp" ]; then
+    cct_clean_temps "$TMPDIR"
+  fi
 
   cct_say "claude-code-termux is uninstalled."
   if [ "$purge" != 1 ] && [ -d "$CCT_VERS" ]; then
