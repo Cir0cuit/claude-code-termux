@@ -160,9 +160,11 @@ claude: Claude Code X failed the Termux start-up check (<reason>); staying on Y.
 Before switching to a version that Claude's updater installed, the launcher runs it four times in a clean
 environment and a private temporary directory: `--version` (must print the version), the built-in search tool
 (`exec -a rg`), a short start-up (`--init-only`) and a start of one child process (`process spawn
-(Bun.spawnSync)`). Each step has a time limit of 120 seconds. If a step crashes, the version is marked as failed and
-you keep using the previous one. Nothing else is needed: the next update from Claude (or a fixed release) is tested
-again automatically, and the launcher does not test the failed file again on every start.
+(Bun.spawnSync)`). Each step has a time limit of 120 seconds. If `--version` does not exit 0 with the version, or a
+step crashes (a signal, or an exit status of 126 or more) or hits its time limit, the version is marked as failed
+and you keep using the previous one; a normal non-zero exit of the last three steps is not a failure. Nothing else
+is needed: the next update from Claude (or a fixed release) is tested again automatically, and the launcher does
+not test the failed file again on every start.
 
 - `claude-termux status` shows the reason, for example `--version: SIGSEGV, status 139`,
   `process spawn (Bun.spawnSync): SIGSYS (blocked system call), status 159`,
@@ -187,7 +189,7 @@ start runs the version you had before.
   but from Android (low memory, or the phantom process killer, see
   [below](#processes-killed-with-signal-9-phantom-process-killer)). Close other apps, or start `claude` again later.
 - `claude: the start-up check of Claude Code X was interrupted; it will run again at the next start`: the checked
-  program received a hang-up or termination signal from outside.
+  program received a hang-up, interrupt, quit or termination signal from outside.
 - `claude: the start-up check of Claude Code X could not be run (the system could not start it); it will run again at the next start`:
   no process could be started for the check (for example the process limit was reached).
 - Ctrl-C, or closing the Termux session, while `claude` prepares a new version: `claude` stops at once with nothing
@@ -238,8 +240,9 @@ The launcher found no version that passed the start-up check. Run `claude-termux
 ## Installer download interrupted
 
 The installer downloads Claude Code to `~/.claude/downloads/cct-<version>-<platform>.zst.part` (compressed) or
-`.bin.part`. When the connection drops or stalls (under 1 KiB/s for 60 seconds), it continues where it stopped,
-up to five attempts in one run:
+`.bin.part`. When the connection drops or stalls (under 1 KiB/s for 60 seconds), or curl fails or is killed in any
+other way except an HTTP error status (408, 429 and 5xx are resumed too) or a write error, it continues where it
+stopped, up to five attempts in one run:
 
 ```
 claude-termux: download interrupted (curl 56); resuming (2/5)...
@@ -260,14 +263,17 @@ installer was killed while its download was still running, the next run first st
 - `the downloaded file does not match the checksum of the release manifest.`: the file is deleted; run the
   installer again. If it keeps failing, something on the network alters the download.
 - `warning: the compressed download could not be verified; downloading the uncompressed file instead`: the
-  compressed file was damaged; the installer takes the uncompressed one (about three times larger).
+  compressed file was damaged; the installer takes the uncompressed one (about three times larger). The same with
+  `warning: the compressed download is not available (curl N)` when the server refuses the compressed file.
+- `the download failed (curl N).`: the server refused the uncompressed file with an HTTP error; the partial file is
+  deleted. Check the version number and the network, then run the installer again.
 - `cannot reach the Claude Code download service`: no connection to `downloads.claude.ai`. The installer first
   prints `Checking the Claude Code release (...)...`; each of these small requests gives up after 30 seconds and is
   tried up to four times.
 - To start a download from zero, run the installer with `--force`.
 
-Partial downloads of other versions are removed by the next installer run; `claude-termux uninstall` removes all of
-them.
+Partial downloads of other versions are removed by the next installer run that downloads; `claude-termux uninstall`
+removes all of them.
 
 ## Another installer or pkg is running
 
@@ -329,7 +335,8 @@ developer options have a setting "Disable child process restrictions"; on others
   to do.
 - `claude: warning: the pin marker .../versions/termux/.pinned was damaged; Claude Code X stays pinned - to end the pin run: claude-termux unpin`:
   the file that records the pin was damaged (for example by a power loss); it was written again for the version
-  that runs now. Run `claude-termux unpin` if you no longer want the pin.
+  that runs now. Run `claude-termux unpin` if you no longer want the pin. If no version was selected, the message
+  ends `... was damaged and no version is selected; pin removed` instead.
 - `claude: the pinned Claude Code X is no longer on this device; pin removed` or
   `claude: the pinned Claude Code X does not pass the start-up check any more; pin removed`: the pin ended; the
   newest version on the device is used.

@@ -15,7 +15,7 @@ Google Play build of Termux or 32-bit devices.
 
 ## Evidence base
 
-The facts below were established in two phases, both before any device test: a research phase before the
+The facts below were established in two phases, neither on a physical device: a research phase before the
 implementation, and an adversarial review of the implementation (its findings are listed in
 [Review findings](#review-findings-referenced-in-the-code)). Experiments ran in Termux Docker containers
 (`termux/termux-docker`). Labels:
@@ -733,4 +733,5 @@ need `/proc/<pid>/exe` or ptrace are skipped visibly; T13 (aarch64 smoke) and T1
 needs `pyte`) are opt-in. Tests tagged `network` (T02, T03, T13, T15) need the real release server, because
 Claude's own updater cannot be redirected. CI (`.github/workflows/ci.yml`) runs shellcheck, `tools/build.sh --check`
 and `bash -n install.sh` on every push and pull request, `tests/run.sh --offline` (the default set without the
-`network` tests) on pull requests and pushes to `main`, and the full suite on manual `workflow_dispatch`.
+`network` tests) on pull requests and pushes to `main`, and, on a manual `workflow_dispatch` with the input
+`integration`, the default set or the tests given in the input `tests`.

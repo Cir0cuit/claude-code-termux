@@ -78,10 +78,10 @@ Log in as usual. When Claude Code wants to open a browser, the launcher points i
 the page in your Android browser; you can also copy the printed URL by hand. (The login flow has not been tested on a
 device yet.)
 
-**If the download is interrupted** (network loss, Termux closed, the phone killed the process), run the installer
-again: it continues where it stopped (`claude-termux: resuming at N MiB`). Within one run it already retries up to
-five times (`claude-termux: download interrupted (curl N); resuming (2/5)...`). After the fifth failed attempt it
-stops with `the download was interrupted. Run the installer again to resume it.` and keeps the partial file in
+**If the download is interrupted** (network loss, Ctrl-C, Termux closed, the phone killed the process), run the
+installer again: it continues where it stopped (`claude-termux: resuming at N MiB`). Within one run it already
+makes up to five attempts (`claude-termux: download interrupted (curl N); resuming (2/5)...`). After the fifth
+failed attempt it stops with `the download was interrupted. Run the installer again to resume it.` and keeps the partial file in
 `~/.claude/downloads/`. A stalled connection (under 1 KiB/s for 60 seconds) counts as interrupted.
 
 ### Choosing a version or channel
@@ -108,9 +108,13 @@ Installer options:
 | `stable`, `latest`, `X.Y.Z` | release channel or exact Claude Code version (default: the channel in Claude Code's settings, else `latest`) |
 | `--no-deps` | do not install Termux packages (`glibc` and `termux-exec-glibc` must already be installed) |
 | `--wrapper-only` | install or upgrade only this project's files; do not download Claude Code |
-| `--force` | download again even if the version is already present (starting from zero); ignore the low-storage refusal |
+| `--force` | download again even if the version is already present (starting from zero); ignore the low-storage refusals |
 | `--uninstall [--purge]` | remove claude-code-termux (see [Uninstall](#uninstall)) |
 | `--version`, `-h`, `--help` | print the installer version or the help text |
+
+Environment: `CLAUDE_TERMUX_ALLOW_ROOT=1` lets the installer run as root (not recommended);
+`CLAUDE_TERMUX_DOWNLOAD_BASE` replaces the download base URL (default
+`https://downloads.claude.ai/claude-code-releases`).
 
 Re-running the installer is safe. It is also the way to repair or upgrade this project's files; a second run skips
 everything that is already in place and downloads nothing. Only one installer can download at a time; a second one
@@ -273,9 +277,9 @@ Code expects its own launcher to be.
   install a new file).
 - **Start-up check with fallback.** Before switching to a new version, the launcher runs it four times in a clean
   environment and a private temporary directory (never in your project directory, so a project's hooks are not
-  run): `--version`, the built-in search tool, a short start-up, and starting one child process. If it crashes (for
-  example with a blocked system call), the version is marked as failed, a warning is printed, and the previous
-  version keeps running. `claude-termux status` shows the reason; `claude-termux retry` tests again.
+  run): `--version`, the built-in search tool, a short start-up, and starting one child process. If `--version` does
+  not report the version, or a step crashes (for example with a blocked system call) or hits its time limit, the
+  version is marked as failed, a warning is printed, and the previous version keeps running. `claude-termux status` shows the reason; `claude-termux retry` tests again.
 - **Environment.** The launcher also sets what Claude Code expects on Linux and Termux does not provide:
   `TERMUX_VERSION` and `PREFIX` if missing, `TMPDIR`, `USER`, `TZ` from Android's time zone setting,
   `BROWSER=termux-open-url`, and `~/.local/bin` on `PATH`. It sets
@@ -325,7 +329,8 @@ session still uses is kept until that session ends. While a version is pinned, t
 kept as well (one more file of about 400 MB). `claude-termux prune` runs the clean-up by hand.
 
 An interrupted installer download stays in `~/.claude/downloads/` (`cct-<version>-<platform>.zst.part` or
-`.bin.part`) so that the next run can resume it. The next installer run removes partial downloads of other versions;
+`.bin.part`) so that the next run can resume it. The next installer run that downloads removes partial downloads of
+other versions;
 `claude-termux uninstall` removes all of them.
 
 ## Uninstall
@@ -335,7 +340,8 @@ claude-termux uninstall
 ```
 
 This removes the launchers (and puts back a `claude` the installer had moved aside), the `claude-termux` command,
-this project's files in `$PREFIX/libexec`, the runnable copies, the installer's partial downloads, leftovers of
+this project's files in `$PREFIX/libexec`, the runnable copies, the installer's partial downloads and its download
+lock (unless an installer is still running: `left ... alone (an installer is running, process N)`), leftovers of
 interrupted runs in `$PREFIX/tmp`, and the links it created in `$PREFIX/glibc` (only those that still point where it
 pointed them). Claude Code's downloaded versions in `~/.local/share/claude/versions/` are kept, so a reinstall does
 not download again.

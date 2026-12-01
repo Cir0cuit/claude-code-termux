@@ -1,8 +1,8 @@
 # Test suite
 
-Docker-based integration tests for claude-code-termux (SPEC sections 9 and 11). They run the real installer and
-the real Claude Code binary inside the official Termux Docker image (`termux/termux-docker`, bionic userland, no
-proot), on any x86_64 Linux host with Docker.
+Docker-based integration tests for claude-code-termux (see also [docs/DESIGN.md](../docs/DESIGN.md#tests)). They
+run the real installer and the real Claude Code binary inside the official Termux Docker image
+(`termux/termux-docker`, bionic userland, no proot), on any x86_64 Linux host with Docker.
 
 ```sh
 tests/run.sh                    # all default tests (T01-T12, T14, T16-T19) on x86_64 (~6 min on a 4-core VM + one-time base build)
@@ -26,8 +26,9 @@ per test and lists all of them after the summary, so nothing is skipped silently
 git-ignored.
 
 CI (`.github/workflows/ci.yml`): after lint, `tests/run.sh --offline` runs on every pull request and push to
-`main` (release files in `tests/.cache/downloads` are cached, keyed on the upstream `latest`/`stable` versions); the
-full suite, aarch64 and T15 run on manual `workflow_dispatch`. Logs are uploaded as an artifact (`tests/.out`).
+`main` (release files in `tests/.cache/downloads` are cached, keyed on the upstream `latest`/`stable` versions). A
+manual `workflow_dispatch` with the input `integration` runs `tests/run.sh` with the arguments in the input `tests`
+(empty = the default set; e.g. `T13`, `T15` or `--arch aarch64`). Logs are uploaded as an artifact (`tests/.out`).
 
 Host requirements: bash, Docker, Python 3 (stdlib only: the mock Anthropic API and the release mirror run on the
 host), curl, sha256sum, flock, and a C compiler for the fake version binaries (`gcc` for x86_64,
