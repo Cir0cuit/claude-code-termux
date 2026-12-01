@@ -432,8 +432,16 @@ fk=$(bash -c '. "$1/common.sh" && cct_free_kb "$HOME"' _ "$LIBEXEC" 2>&1)
 if [[ $fk =~ ^[0-9]+$ ]]; then ok "cct_free_kb \$HOME prints a number of KiB ($fk)"; else bad "cct_free_kb \$HOME does not print a number (got '$fk')"; fi
 
 section "bare install.sh honours autoUpdatesChannel=stable (A11, INS-6)"
-if [ -n "${CCT_UPSTREAM_STABLE:-}" ] && [ "$CCT_UPSTREAM_STABLE" != "$V" ]; then
-	skip "bare install with autoUpdatesChannel=stable: upstream stable is $CCT_UPSTREAM_STABLE, not $V (Claude's own 'claude install' would download it)"
+# Claude's own `claude install` asks the real release server, so this only holds while upstream's stable is $V.
+# Asked again here (the suite asked when it started): upstream publishes at any time, also in the middle of a run.
+if [ -n "${CCT_UPSTREAM_STABLE:-}" ]; then
+	stable_now=$(curl -fsS --max-time 20 https://downloads.claude.ai/claude-code-releases/stable 2>/dev/null) || stable_now=
+	[[ $stable_now =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || stable_now=$CCT_UPSTREAM_STABLE
+else
+	stable_now= # offline run
+fi
+if [ -n "$stable_now" ] && [ "$stable_now" != "$V" ]; then
+	skip "bare install with autoUpdatesChannel=stable: upstream stable is $stable_now, not $V (Claude's own 'claude install' would download it)"
 else
 	run_cap un4 claude-termux uninstall # keeps versions/$V: nothing to download
 	mkdir -p "$HOME/.claude"

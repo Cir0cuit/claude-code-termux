@@ -5,6 +5,13 @@
 #    `apt-get` in front of the real one that fails `install` with apt's own lock messages.
 #  - INS-5 (A10): every source in sources.list is dead. `apt-get update` exits 0 all the same; the installer has
 #    to notice, let `pkg update` pick a live mirror, and install the runtime.
+#  - INS-5, mirror rotation: `pkg update` keeps a mirror that answers its availability check even while that mirror
+#    is in the middle of a sync ("Mirror sync in progress?"), and exits 0. Played deterministically by stand-ins
+#    `apt-get` and `pkg` (shim directory first in PATH) that log their calls and follow a plan, one action per
+#    update call: a mid-sync main mirror rotated away from with `pkg --check-mirror update`; three bad picks in a
+#    row; a failing third-party source (no rotation); a lock reported by `apt-get update` (no pkg call at all);
+#    a pkg that does not know --check-mirror (one call, no more); a pkg that may not pick another mirror (a single
+#    mirror chosen with termux-change-repo, a group of one, TERMUX_PKG_NO_MIRROR_SELECT): no --check-mirror call.
 . /t/container/lib.sh
 bootstrap_second_stage
 check_not "pristine: no Termux glibc yet" test -e "$P/glibc/lib/libc.so.6"
@@ -34,6 +41,220 @@ check_not "nothing installed (libexec)" test -e "$LIBEXEC"
 check_not "nothing installed (\$PREFIX/bin/claude)" test -e "$P/bin/claude"
 rm -rf "$HOME/shim"
 
+# ---- stand-ins for the mirror-rotation sections ----
+SH=$HOME/shim
+cp "$P/etc/apt/sources.list" "$HOME/sources.list.pristine"
+# shim_setup ACTION...: one action per update call (apt-get update, pkg update, pkg --check-mirror update), in order;
+# after the last one every call runs the real thing. Actions:
+#   sync [HOST]  print apt's messages for a main mirror in the middle of a sync and exit 0 (as apt and pkg do);
+#                with HOST (pkg only) first "pick" https://HOST/... the way pkg does: rewrite sources.list
+#   real         apt-get: the real apt-get; pkg: back to the image's own mirror, then the real `apt update`
+#   third        the main mirror is fine, a third-party source fails (exit 0)
+#   lock         another apt holds the lists lock (apt's messages, exit 100)
+#   unknown      a pkg that does not know --check-mirror (exit 1)
+# With $SH/install-lock, `apt-get install` fails with apt's dpkg-lock messages.
+shim_setup() {
+	rm -rf "$SH"
+	mkdir -p "$SH"
+	printf '%s\n' "$@" >"$SH/plan"
+	cp "$HOME/sources.list.pristine" "$P/etc/apt/sources.list"
+	rm -rf "$P"/var/lib/apt/lists/* 2>/dev/null # no index of an earlier update
+	{
+		printf '#!%s/bin/bash\nP=%q\nSH=%q\nPRISTINE=%q\n' "$P" "$P" "$SH" "$HOME/sources.list.pristine"
+		cat <<'EOT'
+me=${0##*/}
+upd=0 call=
+if [ "$me" = pkg ]; then
+	upd=1 call="pkg $*"
+else
+	for a; do
+		case $a in
+			update) upd=1 call="apt-get update" ;;
+			install) call="apt-get install" ;;
+		esac
+	done
+fi
+echo "${call:-$me $*}" >>"$SH/calls"
+if [ "$upd" = 0 ]; then
+	if [ -e "$SH/install-lock" ] && [ "$call" = "apt-get install" ]; then
+		echo "E: Could not get lock $P/var/lib/dpkg/lock-frontend. It is held by process 4242 (apt)" >&2
+		echo "E: Unable to acquire the dpkg frontend lock ($P/var/lib/dpkg/lock-frontend), is another process using it?" >&2
+		exit 100
+	fi
+	exec "$P/bin/$me" "$@"
+fi
+n=$(($(cat "$SH/n" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$SH/n"
+act=$(sed -n "${n}p" "$SH/plan")
+arch=$(dpkg --print-architecture 2>/dev/null || uname -m)
+main_url() { grep -m1 -E '^[[:space:]]*deb[[:space:]]' "$P/etc/apt/sources.list" | grep -oE 'https?://[^ ]+' | head -n1; }
+case $act in
+	'' | real)
+		if [ "$me" = pkg ]; then
+			echo "Picking mirror: (0) the image's own"
+			cp "$PRISTINE" "$P/etc/apt/sources.list"
+			exec "$P/bin/apt" update
+		fi
+		exec "$P/bin/apt-get" "$@"
+		;;
+	sync*)
+		host=${act#sync}
+		host=${host# }
+		if [ "$me" = pkg ] && [ -n "$host" ]; then
+			echo "Testing the available mirrors:"
+			echo "[*] (10) https://$host/termux/apt/termux-main: ok"
+			echo "Picking mirror: (0) $P/etc/termux/mirrors/test/$host"
+			echo "deb https://$host/termux/apt/termux-main stable main" >"$P/etc/apt/sources.list"
+		fi
+		u=$(main_url)
+		u=${u%/}
+		# apt's own words, from a real run against a mirror that was being synchronised
+		echo "Get:1 $u stable InRelease [14.0 kB]"
+		echo "Get:2 $u stable/main $arch Packages [591 kB]"
+		echo "Err:2 $u stable/main $arch Packages"
+		echo "  File has unexpected size (590928 != 591430). Mirror sync in progress? [IP: 192.0.2.1 443]"
+		echo "  Hashes of expected file:"
+		echo "   - Filesize:591430 [weak]"
+		echo "Fetched 14.0 kB in 1s (9982 B/s)"
+		echo "Reading package lists..."
+		echo "E: Failed to fetch $u/dists/stable/main/binary-$arch/Packages.bz2  File has unexpected size (590928 != 591430). Mirror sync in progress? [IP: 192.0.2.1 443]" >&2
+		echo "   Hashes of expected file:" >&2
+		echo "    - Filesize:591430 [weak]" >&2
+		echo "E: Some index files failed to download. They have been ignored, or old ones used instead." >&2
+		exit 0
+		;;
+	third)
+		u=$(main_url)
+		t=https://third-party.example.invalid/apt
+		echo "Hit:1 $u stable InRelease"
+		echo "Err:2 $t stable InRelease"
+		echo "  Could not resolve 'third-party.example.invalid'"
+		echo "Reading package lists..."
+		echo "W: Failed to fetch $t/dists/stable/InRelease  Could not resolve 'third-party.example.invalid'" >&2
+		echo "W: Some index files failed to download. They have been ignored, or old ones used instead." >&2
+		exit 0
+		;;
+	lock)
+		echo "Reading package lists..."
+		echo "E: Could not get lock $P/var/lib/apt/lists/lock. It is held by process 4242 (apt)" >&2
+		echo "E: Unable to lock directory $P/var/lib/apt/lists/" >&2
+		exit 100
+		;;
+	unknown)
+		echo "Unknown command: '$1' (run 'pkg help' for usage information)"
+		exit 1
+		;;
+esac
+echo "shim: unknown action '$act'" >&2
+exit 99
+EOT
+	} >"$SH/apt-get"
+	chmod 755 "$SH/apt-get"
+	cp "$SH/apt-get" "$SH/pkg"
+}
+# shim_calls [all]: the update calls in order, joined with "|" (with "all": also `apt-get install` calls)
+shim_calls() {
+	if [ "${1:-}" = all ]; then cat "$SH/calls"; else grep -v '^apt-get install' "$SH/calls"; fi 2>/dev/null | tr '\n' '|' | sed 's/|$//'
+}
+nothing_installed() {
+	check_not "nothing installed (Termux glibc)" test -e "$P/glibc/lib/libc.so.6"
+	check_not "nothing installed (libexec)" test -e "$LIBEXEC"
+	check_not "nothing installed (\$PREFIX/bin/claude)" test -e "$P/bin/claude"
+}
+ROT="did not deliver its package lists (it may be synchronising); asking pkg to pick a mirror again"
+# termux-change-repo's choice: a link to one mirror file or to a group directory; absent in the image (all mirrors)
+CHOSEN=$P/etc/termux/chosen_mirrors
+mkdir -p "$P/etc/termux"
+printf 'WEIGHT=1\nMAIN="https://one.mirror.invalid/termux-main"\n' >"$HOME/one-mirror"
+FINAL1="claude-termux: could not install the required Termux packages (glibc-repo, glibc, termux-exec-glibc)."
+FINAL2="claude-termux: Check the network connection, run 'pkg update' and then this installer again."
+HINT="termux-change-repo"
+
+section "mirror rotation: apt-get update reports a package lock (INS-7 path, no pkg call)"
+shim_setup lock
+touch "$SH/install-lock"
+run_cap rot-lock env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
+show "$LASTLOG" 8
+assert_rc "install.sh exits 1" 1
+assert_contains "the installer names the lock" "$SERR" \
+	"claude-termux: another pkg/apt process is running (it holds the package lock). Wait for it to finish, then run the installer again."
+assert_not_contains "and does not blame the network" "$SERR" "Check the network connection"
+assert_eq "no pkg call and no install attempt: the only call is apt-get update" "$(shim_calls all)" "apt-get update"
+assert_not_contains "no mirror rotation" "$SOUT" "$ROT"
+nothing_installed
+
+section "mirror rotation: three bad picks in a row (INS-5)"
+shim_setup sync "sync bad-0.mirror.invalid" "sync bad-1.mirror.invalid" "sync bad-2.mirror.invalid" "sync bad-3.mirror.invalid" "sync bad-4.mirror.invalid"
+run_cap rot-3bad env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
+show "$LASTLOG" 14
+assert_rc "install.sh exits 1" 1
+assert_contains "one progress line per pick, naming the mirror that failed" "$SOUT" \
+	"claude-termux: the package mirror bad-0.mirror.invalid $ROT (1/3)..." \
+	"claude-termux: the package mirror bad-1.mirror.invalid $ROT (2/3)..." \
+	"claude-termux: the package mirror bad-2.mirror.invalid $ROT (3/3)..."
+assert_not_contains "no fourth pick" "$SOUT" "(4/3)"
+assert_eq "calls: apt-get update, pkg update, exactly three pkg --check-mirror update" "$(shim_calls)" \
+	"apt-get update|pkg update -y|pkg --check-mirror update|pkg --check-mirror update|pkg --check-mirror update"
+assert_contains "the final message keeps what it said and names termux-change-repo" "$SERR" "$FINAL1" "$FINAL2" "$HINT"
+assert_contains "pkg's output went to the installer's log" "$(cat "${TMPDIR:-$P/tmp}/claude-code-termux.log" 2>/dev/null)" \
+	"Picking mirror: (0) $P/etc/termux/mirrors/test/bad-3.mirror.invalid" "Mirror sync in progress?"
+nothing_installed
+
+section "mirror rotation: a third-party source fails, the main mirror is fine (no rotation)"
+shim_setup third third
+run_cap rot-third env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
+show "$LASTLOG" 8
+assert_eq "calls: apt-get update and pkg update only, no pkg --check-mirror" "$(shim_calls)" "apt-get update|pkg update -y"
+assert_not_contains "no mirror rotation" "$SOUT" "$ROT"
+nothing_installed
+
+section "mirror rotation: a pkg that does not know --check-mirror (one call, no more)"
+# also: a chosen mirror group with several mirrors (one of them in a subdirectory: pkg counts with find) rotates
+mkdir -p "$CHOSEN/sub"
+cp "$HOME/one-mirror" "$CHOSEN/one"
+cp "$HOME/one-mirror" "$CHOSEN/sub/two"
+cp "$HOME/one-mirror" "$CHOSEN/three.dpkg-old" # not a mirror for pkg
+shim_setup sync "sync bad-0.mirror.invalid" unknown
+run_cap rot-unknown env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
+show "$LASTLOG" 10
+assert_rc "install.sh exits 1" 1
+assert_eq "calls: exactly one pkg --check-mirror update" "$(shim_calls)" \
+	"apt-get update|pkg update -y|pkg --check-mirror update"
+assert_contains "the one attempt is announced" "$SOUT" "claude-termux: the package mirror bad-0.mirror.invalid $ROT (1/3)..."
+assert_not_contains "no second attempt" "$SOUT" "(2/3)"
+assert_contains "the final message names termux-change-repo" "$SERR" "$FINAL1" "$HINT"
+nothing_installed
+rm -rf "$CHOSEN"
+
+# pkg's select_mirror keeps the current mirror when it may not choose: then a --check-mirror call cannot help
+no_pick_case() { # NAME [env assignments...]: run the installer on a mid-sync main mirror; expect no rotation
+	local name=$1
+	shift
+	shim_setup sync sync sync sync sync # extra calls (the old product made three more) fail the same way
+	run_cap "rot-nopick-$name" env "$@" PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
+	show "$LASTLOG" 8
+	assert_rc "install.sh exits 1" 1
+	assert_eq "calls: apt-get update and pkg update only, no pkg --check-mirror" "$(shim_calls)" "apt-get update|pkg update -y"
+	assert_not_contains "no announced pick" "$SOUT" "did not deliver its package lists"
+	assert_contains "the final message names termux-change-repo" "$SERR" "$FINAL1" "$HINT"
+	nothing_installed
+}
+section "mirror rotation: a single mirror chosen with termux-change-repo (no --check-mirror call)"
+ln -s "$HOME/one-mirror" "$CHOSEN"
+no_pick_case single
+rm -f "$CHOSEN"
+section "mirror rotation: a mirror group with one mirror (no --check-mirror call)"
+mkdir -p "$CHOSEN"
+cp "$HOME/one-mirror" "$CHOSEN/one"
+cp "$HOME/one-mirror" "$CHOSEN/one.dpkg-new" # leftovers of dpkg and editors are no mirrors for pkg
+cp "$HOME/one-mirror" "$CHOSEN/one~"
+no_pick_case group1
+rm -rf "$CHOSEN"
+section "mirror rotation: TERMUX_PKG_NO_MIRROR_SELECT is set (no --check-mirror call)"
+no_pick_case noselect TERMUX_PKG_NO_MIRROR_SELECT=1
+rm -rf "$SH"
+cp "$HOME/sources.list.pristine" "$P/etc/apt/sources.list"
+
 section "dead apt mirror in sources.list (INS-5, A10)"
 cp "$P/etc/apt/sources.list" "$HOME/sources.list.orig"
 echo 'deb http://127.0.0.1:9/termux-main stable main' >"$P/etc/apt/sources.list"
@@ -56,4 +277,24 @@ run_cap status claude-termux status
 assert_rc "claude-termux status exits 0" 0
 assert_contains "status: the runtime packages are there" "$OUT" "packages: glibc "
 assert_not_contains "status: no runtime package is missing" "$OUT" "MISSING"
+
+section "mirror rotation: a main mirror in the middle of a sync (INS-5)"
+# back to a Termux without the glibc runtime (the section above installed it)
+run_cap purge-runtime env DEBIAN_FRONTEND=noninteractive apt-get -y -q --allow-remove-essential purge --autoremove termux-exec-glibc glibc glibc-repo
+check_not "fixture: the Termux glibc runtime is gone again" test -e "$P/glibc/lib/libc.so.6"
+shim_setup sync "sync sync-0.mirror.invalid" "sync sync-1.mirror.invalid" real
+run_cap rot-midsync env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
+show "$LASTLOG" 14
+if [ "$RC" != 0 ]; then sed 's/^/      | /' "${TMPDIR:-$P/tmp}/claude-code-termux.log" 2>/dev/null | tail -n 25; fi
+assert_rc "install.sh --wrapper-only exits 0" 0
+assert_contains "two progress lines, each naming the mirror that failed" "$SOUT" \
+	"claude-termux: the package mirror sync-0.mirror.invalid $ROT (1/3)..." \
+	"claude-termux: the package mirror sync-1.mirror.invalid $ROT (2/3)..."
+assert_not_contains "no third pick" "$SOUT" "(3/3)"
+assert_eq "calls: apt-get update, pkg update, two pkg --check-mirror update, then apt-get update for glibc-repo" "$(shim_calls)" \
+	"apt-get update|pkg update -y|pkg --check-mirror update|pkg --check-mirror update|apt-get update"
+load_config
+check "the Termux glibc runtime is installed" test -x "${C_LDSO:-/nonexistent}"
+check "termux-exec-glibc is installed" test -e "$P/glibc/lib/libtermux-exec.so"
+rm -rf "$SH"
 finish

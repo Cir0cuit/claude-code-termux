@@ -33,6 +33,7 @@ report it together with the output of `claude-termux doctor`.
 | `claude: no runnable Claude Code version is available` | no version passed the start-up check, or none is on disk | [details](#no-runnable-claude-code-version-is-available) |
 | Installer: `the download was interrupted`, or it seems stuck | network loss or a stalled connection | [details](#installer-download-interrupted) |
 | Installer: `another claude-code-termux installer is running` / `another pkg/apt process is running` | a second installer, or `pkg`/`apt` in another session | [details](#another-installer-or-pkg-is-running) |
+| Installer: `Mirror sync in progress?`, `Unable to locate package glibc-repo`, `asking pkg to pick a mirror again` | the package mirror is being synchronised or broken | [details](#a-package-mirror-is-synchronising-or-broken) |
 | Installer refuses because of free space; `claude` cannot prepare a new version | not enough storage | [details](#low-disk-space) |
 | Shell commands, hooks or MCP servers die with signal 9; `[Process completed (signal 9)]` | Android's phantom process killer | [details](#processes-killed-with-signal-9-phantom-process-killer) |
 | `claude: note: the selected version was dated in the future (device clock was wrong); corrected` | the clock was wrong when a version was installed | [details](#messages-about-the-clock-and-the-pin-marker) |
@@ -284,12 +285,37 @@ anything and can also be deleted by hand.
   installer is running any more (for example its Termux session was closed), run the installer again: it detects
   a lock that no running process holds and takes it over.
 - `claude-termux: another pkg/apt process is running (it holds the package lock). Wait for it to finish, then run the installer again.`:
-  `pkg` or `apt` is running in another Termux session (the installer waited up to 5 minutes for it). Let it
-  finish, then run the installer again.
+  `pkg` or `apt` is running in another Termux session (when it held the lock for installing, the installer waited
+  up to 5 minutes for it). Let it finish, then run the installer again.
 - `could not install the required Termux packages (glibc-repo, glibc, termux-exec-glibc).`: the installer shows
   the last lines of apt's output. If the package mirror is unreachable, the installer has already tried
   `pkg update`, which picks another mirror; check the network, run `pkg update` (or `termux-change-repo`) and the
-  installer again.
+  installer again. See also the next section.
+
+## A package mirror is synchronising or broken
+
+apt's output (shown by the installer when it fails) contains
+`File has unexpected size (...). Mirror sync in progress?`, `Some index files failed to download` or, later,
+`E: Unable to locate package glibc-repo`: the Termux package mirror in use delivered no usable package lists.
+Mirrors copy the main repository regularly and can be inconsistent while a copy runs; some are slow or dead.
+`pkg update` alone often does not help, because pkg keeps the current mirror as long as it answers at all.
+
+What the installer (and `claude-termux repair`) does by itself: when `apt-get update` fails it runs `pkg update`;
+when the main repository's mirror still fails, it asks pkg to test the mirrors and pick again
+(`pkg --check-mirror update`) up to three times, printing
+`the package mirror <host> did not deliver its package lists (it may be synchronising); asking pkg to pick a mirror again (1/3)...`
+(pkg picks at random by weight, so it may pick the same mirror again).
+
+It does not do that
+- for a failing third-party repository: fix or remove that source in `$PREFIX/etc/apt/sources.list.d/`;
+- when pkg may not choose: a single mirror, or a group with one mirror, was chosen with `termux-change-repo`, or
+  `TERMUX_PKG_NO_MIRROR_SELECT` is set.
+
+An older pkg that does not know `--check-mirror` gets one attempt only.
+
+The way out by hand (the installer's final message names it too): run `termux-change-repo`, choose another mirror
+group or a single mirror, then `pkg update` and the installer again. Waiting until the mirror has finished its sync
+also helps.
 
 ## Low disk space
 

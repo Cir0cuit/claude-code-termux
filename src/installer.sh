@@ -415,7 +415,8 @@ step_deps() {
       die 'another pkg/apt process is running (it holds the package lock). Wait for it to finish, then run the installer again.'
     fi
     die 'could not install the required Termux packages (glibc-repo, glibc, termux-exec-glibc).' \
-      "Check the network connection, run 'pkg update' and then this installer again."
+      "Check the network connection, run 'pkg update' and then this installer again." \
+      "If a package mirror keeps failing (for example 'Mirror sync in progress?' above), pick another one with 'termux-change-repo'."
   fi
   if ! cct_runtime_present; then
     show_log_tail

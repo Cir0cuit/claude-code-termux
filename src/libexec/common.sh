@@ -561,29 +561,117 @@ cct_apt() {
     -o DPkg::Lock::Timeout=300 "$@" < /dev/null >> "${CCT_LOG:-/dev/null}" 2>&1
 }
 
-# INS-5: `apt-get update` exits 0 even when every source failed, so its output decides too.
-cct_apt_update() {
-  local out rc=0
-  out=$(DEBIAN_FRONTEND=noninteractive apt-get -y -q -o DPkg::Lock::Timeout=300 update 2>&1 < /dev/null) || rc=$?
-  printf '%s\n' "$out" >> "${CCT_LOG:-/dev/null}" 2>/dev/null || true
-  [ "$rc" -eq 0 ] || return 1
-  case $out in
+# INS-5: `apt-get update` and `pkg update` exit 0 even when every source failed, so their output decides too.
+# The output of the last such run is kept in CCT_UPDATE_OUT (and appended to $CCT_LOG) for the checks below.
+CCT_UPDATE_OUT=
+CCT_MIRROR_HOST=
+cct_lists_ok() { # RC: exit status of the run whose output is in CCT_UPDATE_OUT
+  printf '%s\n' "$CCT_UPDATE_OUT" >> "${CCT_LOG:-/dev/null}" 2>/dev/null || true
+  [ "$1" -eq 0 ] || return 1
+  case $CCT_UPDATE_OUT in
     *'Failed to fetch'* | *'Some index files failed to download'*) return 1 ;;
   esac
   return 0
 }
 
-# Package lists: apt first; when that fails (a dead or retired mirror in sources.list) `pkg update` lets Termux
-# pick a live mirror. Returns 1 when both failed.
+cct_apt_update() {
+  local rc=0
+  CCT_UPDATE_OUT=$(DEBIAN_FRONTEND=noninteractive apt-get -y -q -o DPkg::Lock::Timeout=300 update 2>&1 < /dev/null) || rc=$?
+  cct_lists_ok "$rc"
+}
+
+cct_pkg_update() { # ARGS for pkg
+  local rc=0
+  CCT_UPDATE_OUT=$(pkg "$@" 2>&1 < /dev/null) || rc=$?
+  cct_lists_ok "$rc"
+}
+
+# The last run stopped at a package lock that another pkg/apt holds: no mirror helps with that (INS-7).
+cct_update_locked() {
+  case $CCT_UPDATE_OUT in
+    *'Could not get lock'* | *'Unable to lock'* | *'Unable to acquire the dpkg frontend lock'*) return 0 ;;
+  esac
+  return 1
+}
+
+# True when the last run failed to fetch from the main repository's mirror: the first `deb` line of sources.list
+# as that run left it (pkg rewrites the file when it picks a mirror). A failure of another source (a third-party
+# repository, the glibc repository's own host) or a pkg error without a fetch does not count: another pick of
+# the main mirror cannot fix those. Sets CCT_MIRROR_HOST to the mirror's host name.
+cct_main_mirror_failed() {
+  local line url='' list=$CCT_PREFIX/etc/apt/sources.list re='(https?://[^[:space:]]+)'
+  [ -r "$list" ] || return 1
+  while IFS= read -r line; do
+    case ${line#"${line%%[![:space:]]*}"} in # without leading blanks
+      deb[[:space:]]*) ;;
+      *) continue ;;
+    esac
+    [[ $line =~ $re ]] && url=${BASH_REMATCH[1]%/}
+    break # pkg, too, takes the first deb line
+  done < "$list"
+  [ -n "$url" ] || return 1
+  CCT_MIRROR_HOST=${url#*://}
+  CCT_MIRROR_HOST=${CCT_MIRROR_HOST%%/*}
+  # apt names the source in "Err:N <uri> <suite> ..." and "E:/W: Failed to fetch <uri>/dists/..."
+  while IFS= read -r line; do
+    case $line in
+      Err:* | *'Failed to fetch '*) ;;
+      *) continue ;;
+    esac
+    case "$line " in
+      *" $url "* | *" $url/"*) return 0 ;;
+    esac
+  done <<< "$CCT_UPDATE_OUT"
+  return 1
+}
+
+# True when pkg may pick a mirror other than the current one: not with TERMUX_PKG_NO_MIRROR_SELECT, and not when
+# termux-change-repo chose a single mirror (chosen_mirrors is that mirror's file, or a group of one); without
+# chosen_mirrors (or a broken link) pkg picks among all mirrors. Same rules, and for a group the same `find`, as
+# pkg's select_mirror.
+cct_pkg_can_pick() {
+  local chosen=$CCT_PREFIX/etc/termux/chosen_mirrors list f n=0
+  [ -z "${TERMUX_PKG_NO_MIRROR_SELECT-}" ] || return 1
+  if [ -d "$chosen" ]; then
+    list=$(find "$chosen/" -type f ! -name '*.dpkg-old' ! -name '*.dpkg-new' ! -name '*~' 2> /dev/null) || true
+    while IFS= read -r f; do
+      [ -z "$f" ] || n=$((n + 1))
+    done <<< "$list"
+    [ "$n" -gt 1 ]
+    return
+  fi
+  [ ! -f "$chosen" ]
+}
+
+# INS-5: package lists. apt first; when that fails (a dead or retired mirror in sources.list) `pkg update` lets
+# Termux pick a live mirror. pkg keeps the current mirror while it answers a HEAD request for its Release file,
+# which a mirror in the middle of a sync does ("Mirror sync in progress?"), so while the main repository's
+# mirror still fails, `pkg --check-mirror update` makes pkg test the mirrors and pick again (at most 3 times;
+# its weighted random pick may return the same mirror, hence "pick again", not "another mirror").
+# No rotation when it cannot help: a package lock (returned at once, so that the caller's lock message comes
+# quickly), a failed source other than the main mirror, a pkg that may not pick (cct_pkg_can_pick). A pkg that
+# does not know --check-mirror gets one (announced) attempt: its "Unknown command" carries no failed fetch.
+# Returns 0 when the lists came, 2 on a lock, 1 otherwise.
 cct_update_lists() {
+  local try=0
   cct_apt_update && return 0
-  pkg update -y < /dev/null >> "${CCT_LOG:-/dev/null}" 2>&1
+  cct_update_locked && return 2
+  cct_pkg_update update -y && return 0
+  while [ "$try" -lt 3 ] && ! cct_update_locked && cct_main_mirror_failed && cct_pkg_can_pick; do
+    try=$((try + 1))
+    cct_say "the package mirror $CCT_MIRROR_HOST did not deliver its package lists (it may be synchronising); asking pkg to pick a mirror again ($try/3)..."
+    cct_pkg_update --check-mirror update && return 0
+  done
+  cct_update_locked && return 2
+  return 1
 }
 
 # Installs what is missing of: glibc, termux-exec-glibc (from glibc-repo, without Recommends: G1), termux-exec,
-# curl. Does nothing (no network, no apt) when everything is installed. Returns 1 with a message on failure.
+# curl. Does nothing (no network, no apt) when everything is installed. Returns 1 with a message on failure, without
+# one when another pkg/apt holds the package lock (apt's words are in $CCT_LOG; the installer names it: INS-7).
 cct_install_deps() {
   local -a runtime=() other=() flags=(--no-install-recommends)
+  local rc=0
   if [ "$(cct_pkg_manager)" != apt ]; then
     if cct_runtime_present; then
       return 0
@@ -608,7 +696,10 @@ cct_install_deps() {
   fi
 
   cct_say "Updating package lists..."
-  if ! cct_update_lists; then
+  cct_update_lists || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    return 1 # another pkg/apt holds the package lock: installing would wait for it, then fail (INS-7)
+  elif [ "$rc" -ne 0 ]; then
     cct_warn "could not update the package lists; trying to install anyway"
   fi
   if [ "${#runtime[@]}" -gt 0 ]; then
