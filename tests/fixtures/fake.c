@@ -16,6 +16,8 @@
  *
  * Every mode: if CCT_FAKE_LOG names a file, each invocation appends "VER|cwd|arg1|arg2..." to it first. The
  * start-up check runs under `env -i`, so only starts with the caller's environment are logged.
+ * The good modes: if CCT_FAKE_INSTALL_SLEEP is set, `install [...]` sleeps that many seconds before it answers (a
+ * `claude install` that hangs on a bad network; the installer runs it with the caller's environment).
  */
 #include <signal.h>
 #include <stdio.h>
@@ -41,6 +43,8 @@ static int good(int argc, char **argv, const char *a0, int isver) {
   }
   if (argc > 2 && !strcmp(argv[1], "--exec")) { execve(argv[2], argv + 2, environ); perror("execve"); return 126; }
   if (argc > 2 && !strcmp(argv[1], "--sleep")) { sleep((unsigned)atoi(argv[2])); return 0; }
+  if (argc > 1 && !strcmp(argv[1], "install") && getenv("CCT_FAKE_INSTALL_SLEEP"))
+    sleep((unsigned)atoi(getenv("CCT_FAKE_INSTALL_SLEEP")));
   printf("fake claude %s args:", VER);
   for (int i = 1; i < argc; i++) printf(" %s", argv[i]);
   puts("");

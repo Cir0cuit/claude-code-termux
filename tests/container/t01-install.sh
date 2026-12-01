@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # T01: install from a PRISTINE Termux image (default target = "latest" of the local mirror), check the installed
-# layout of SPEC section 3, `claude --version`, `claude doctor` "Running: native", launcher environment, and that a
-# second run is idempotent and fast (no download, nothing rewritten).
+# layout (docs/DESIGN.md, "On-disk layout"), `claude --version`, `claude doctor` "Running: native", launcher
+# environment, and that a second run is idempotent and fast (no download, nothing rewritten).
 . /t/container/lib.sh
 WANT=$CCT_NEW # mirror "latest"
 

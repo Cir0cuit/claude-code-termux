@@ -756,6 +756,18 @@ cct_uninstall() {
       rm -f -- "$f" && cct_say "removed $f"
     fi
   done
+  # INS-4: names of claude-code-termux 0.1.0 (claude-<ver>-<platform>.<pid>[.zst]). Its installer removed them
+  # only when it ended by itself; later installers do so only on a run that downloads. The file of a process that
+  # is alive is left alone (the same rule as the installer's clean_stale).
+  for f in "$d"/claude-*-linux-*.[0-9]*; do
+    if [ ! -f "$f" ] || [ -L "$f" ]; then
+      continue
+    fi
+    [[ ${f##*/} =~ ^claude-.+-linux-(x64|arm64)\.([0-9]+)(\.zst)?$ ]] || continue
+    if ! cct_pid_alive "${BASH_REMATCH[2]}"; then
+      rm -f -- "$f" && cct_say "removed $f"
+    fi
+  done
   # a stolen lock that its thief (a killed installer) did not get to delete
   for f in "$d"/cct.lock.stale.*; do
     if [ -d "$f" ] && [ ! -L "$f" ]; then

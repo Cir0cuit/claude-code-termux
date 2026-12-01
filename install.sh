@@ -61,9 +61,9 @@ CCT_PAYLOAD_NAMES=(launcher adopt set-interp common.sh claude-termux)
 cct_payload_sha() {
   case $1 in
     launcher) echo e9be3e3fe0860efef5a67bbacd1fadabc5b9d4181285c7c0178f61dbca4a8c55 ;;
-    adopt) echo 77b568c0e3ae297b6aa46333593f02c8b4f48ff1a1474bf5672d92105617b869 ;;
+    adopt) echo 78a90c8c4b347cfbe1bc69d693514ca7d405753cc19ad5804bb006a567a3e404 ;;
     set-interp) echo 1bf1691ef4eb18360f3637a6c20daf8a30c7f4ff9ba3f77c3d157e4ba0fdaf5e ;;
-    common.sh) echo 5f913a2b441028241df84d919ce58de47dc7620ede74e76cc6d611d87a6e3f20 ;;
+    common.sh) echo b56e20a849c36695584925f27ebdc624814dac6519cbfdfc5a148221ba513a70 ;;
     claude-termux) echo ed20b3545455ca9f7eb663e8f783d1be253091b9f2107fc75ad024ff318725b8 ;;
     *) return 1 ;;
   esac
@@ -930,10 +930,6 @@ read_pin() {
   fi
   if [ -n "$CUR" ]; then
     cct_warn "the pin marker $RT/.pinned was damaged; Claude Code $CUR stays pinned - to end the pin run: claude-termux unpin"
-    # something that is not a regular file cannot be replaced by the rename in write_pin
-    if [ -L "$RT/.pinned" ] || [ ! -f "$RT/.pinned" ]; then
-      rm -rf -- "${RT:?}/.pinned"
-    fi
     write_pin "$CUR" || true
   else
     cct_warn "the pin marker $RT/.pinned was damaged and no version is selected; pin removed"
@@ -943,9 +939,14 @@ read_pin() {
 
 write_pin() {
   local t="$RT/.pinned.tmp.$$"
+  # A marker that is not a regular file (a directory) cannot be replaced by the rename: without -T mv puts the new
+  # marker INTO it and reports success.
+  if [ -L "$RT/.pinned" ] || { [ -e "$RT/.pinned" ] && [ ! -f "$RT/.pinned" ]; }; then
+    rm -rf -- "${RT:?}/.pinned"
+  fi
   # NEW-4: the data must be on disk before the rename, or a power loss leaves an empty marker
   if printf '%s\n' "$1" > "$t" 2>/dev/null && { sync -- "$t" 2>/dev/null 3>&- || true; } &&
-    mv -f -- "$t" "$RT/.pinned"; then
+    mv -T -f -- "$t" "$RT/.pinned"; then
     PIN=$1
     return 0
   fi
@@ -955,7 +956,7 @@ write_pin() {
 }
 
 drop_pin() {
-  rm -f -- "$RT/.pinned"
+  rm -rf -- "${RT:?}/.pinned" # -r: a marker that is a directory must go as well
   PIN=''
 }
 
@@ -2376,6 +2377,18 @@ cct_uninstall() {
   d=$HOME/.claude/downloads
   for f in "$d"/cct-*; do
     if [ -f "$f" ] && [ ! -L "$f" ]; then
+      rm -f -- "$f" && cct_say "removed $f"
+    fi
+  done
+  # INS-4: names of claude-code-termux 0.1.0 (claude-<ver>-<platform>.<pid>[.zst]). Its installer removed them
+  # only when it ended by itself; later installers do so only on a run that downloads. The file of a process that
+  # is alive is left alone (the same rule as the installer's clean_stale).
+  for f in "$d"/claude-*-linux-*.[0-9]*; do
+    if [ ! -f "$f" ] || [ -L "$f" ]; then
+      continue
+    fi
+    [[ ${f##*/} =~ ^claude-.+-linux-(x64|arm64)\.([0-9]+)(\.zst)?$ ]] || continue
+    if ! cct_pid_alive "${BASH_REMATCH[2]}"; then
       rm -f -- "$f" && cct_say "removed $f"
     fi
   done
@@ -3870,9 +3883,15 @@ step_claude() {
 # adopt is called with BASH_ENV empty (LAU-3): it is a bash script, and a BASH_ENV file that prints would end
 # up in the version string we capture.
 step_adopt() {
-  local sel='' rc=0
+  local sel='' rc=0 pinned=0
   cct_read_pin
-  if [ -n "$VER" ] && { [ -n "$TARGET" ] || [ -z "$CCT_PIN" ]; }; then
+  cct_read_selected
+  # NEW-4: a marker that exists but holds no version (cut short by a power loss) still pins the selected version:
+  # `adopt --launch` writes it again and says so, where `adopt --select` would end the pin without a word.
+  if [ -n "$CCT_PIN" ] || { [ -n "$CCT_SEL" ] && { [ -e "$CCT_RT/.pinned" ] || [ -L "$CCT_RT/.pinned" ]; }; }; then
+    pinned=1
+  fi
+  if [ -n "$VER" ] && { [ -n "$TARGET" ] || [ "$pinned" = 0 ]; }; then
     step "Preparing Claude Code $VER for Termux (start-up check)..."
     # The requested version must end up selected even if another file on disk is newer. An explicit target is
     # a new explicit choice: a pin set with `claude-termux use` ends here (adopt --select without --pin).
@@ -3898,10 +3917,14 @@ step_adopt() {
 # launcher in place nothing is downloaded again (U9). Not fatal.
 # SEC-1: it runs from $HOME, never from the directory the installer was started in (the official installer
 # changes to its download directory for the same call): a project's .claude/settings.json must not be read.
+# --foreground: no process group of its own, so a Ctrl-C or a hang-up reaches `claude install` as well (LAU-2).
+# In a group of its own it never saw the signal, and the installer's trap ran only when the command was over
+# (about 90 s when the network hangs; the limit is 600 s). The braces keep bash's own line about a command that a
+# signal ended ("Hangup ...", "Terminated ...") off the terminal.
 step_register() {
   local -a args=(install)
   [ -z "$TARGET" ] || args+=("$TARGET")
-  if (cd -- "$HOME" && exec timeout -s KILL 600 "$PREFIX/bin/claude" "${args[@]}") < /dev/null >> "$CCT_LOG" 2>&1; then
+  if { (cd -- "$HOME" && exec timeout --foreground -s KILL 600 "$PREFIX/bin/claude" "${args[@]}") < /dev/null >> "$CCT_LOG" 2>&1; } 2> /dev/null; then
     return 0
   fi
   warn "'claude ${args[*]}' did not finish cleanly; this is harmless (Claude registers itself at its first update check)"
@@ -3952,8 +3975,9 @@ main() {
   # NEW-2: explicit traps instead of bash's own "run the EXIT trap when a signal ends the shell", which it
   # skips more often than not for a SIGHUP that arrives while it waits in a command substitution. With a trap
   # the lock and the stage directory are removed whenever the session is closed, Ctrl-C is pressed or the
-  # installer is killed; a partial download is kept (D5). While a foreground command runs, bash runs the trap
-  # when that command ends; the long download is waited for with the wait builtin, which returns at once.
+  # installer is killed; a partial download is kept (INS-3). While a foreground command runs, bash runs the trap
+  # when that command ends; the long download is waited for with the wait builtin, which returns at once, and
+  # apt and `claude install` stay in the installer's process group, where the terminal's signal reaches them too.
   # (A hang-up often comes twice - from the kernel and from the session's shell: nothing may interrupt the exit.)
   trap 'trap "" HUP INT TERM; DIED=1; exit 129' HUP
   trap 'trap "" HUP INT TERM; DIED=1; exit 130' INT

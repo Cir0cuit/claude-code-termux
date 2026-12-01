@@ -273,7 +273,9 @@ installer was killed while its download was still running, the next run first st
 - To start a download from zero, run the installer with `--force`.
 
 Partial downloads of other versions are removed by the next installer run that downloads; `claude-termux uninstall`
-removes all of them.
+removes all of them. The same goes for what an interrupted installer of release 0.1.0 left there
+(`claude-<version>-<platform>.<number>` or `...<number>.zst`, up to about 400 MB): such a file is not used by
+anything and can also be deleted by hand.
 
 ## Another installer or pkg is running
 

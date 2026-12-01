@@ -5,7 +5,8 @@
 #   A = 91.0.1 (pinned)   B = 91.0.2 (downloaded later, waits)   C = 91.0.3 (newer still)
 #   D = 92.0.1 / E = 92.0.2: the UPD-2 sequence (pinned version exists only as a runnable copy in use)
 #   P1 = 93.0.1 (pinned) / W1 = 93.0.2, W2 = 93.0.3 (waiting): final fix round - the pinned version's own file is
-#   written again (NEW-5), a damaged pin marker (NEW-4), concurrent starts while pinned (NEW-3)
+#   written again (NEW-5), a damaged pin marker (NEW-4), concurrent starts while pinned (NEW-3); then a marker that
+#   is a directory, and the installer (`install.sh --force` from a file:// release directory) with an emptied marker
 . /t/container/lib.sh
 if ! have_fakes; then
 	skip "all pin checks need the fake binaries: ${CCT_FAKES_NOTE:-no fakes}"
@@ -225,6 +226,63 @@ assert_eq ".selected = $P1" "$(selected)" "$P1"
 assert_eq ".pinned = $P1" "$(pinned)" "$P1"
 check_not "no adoption lock left" test -e "$RT/.lock"
 assert_eq "no temp files left" "$(leftover_tmp)" ""
+
+# A marker that is a directory (nothing of ours creates one, but the repair of NEW-4 expects it): `use` moved the
+# new marker INTO it and `unpin` could not remove it, and both said they had done what was asked.
+section "a pin marker that is a directory: use and unpin do what they say"
+rm -rf "$RT/.pinned"
+mkdir "$RT/.pinned"
+run_cap dir-use claude-termux use "$P1"
+show "$LASTLOG" 4
+assert_rc "use $P1 exits 0" 0
+assert_contains "use prints the pin message" "$SOUT" "$(use_msg "$P1")"
+assert_eq "the marker is a file that holds $P1" "$([ -f "$RT/.pinned" ] && pinned)" "$P1"
+run_cap dir-status claude-termux status
+assert_contains "status: $P1 (pinned)" "$OUT" "Claude Code: $P1 (pinned)"
+rm -rf "$RT/.pinned"
+mkdir "$RT/.pinned"
+run_cap dir-unpin claude-termux unpin
+show "$LASTLOG" 4
+assert_rc "unpin exits 0" 0
+assert_eq "unpin prints nothing on stderr" "$SERR" ""
+assert_contains "unpin message names the selected version" "$SOUT" "claude-termux: unpinned; now using Claude Code $(selected)"
+check_not "the marker is gone" test -e "$RT/.pinned"
+run_cap dir-start claude --version
+assert_eq "the next start is silent" "$SERR" ""
+check_not "and does not bring the pin back" test -e "$RT/.pinned"
+
+# The installer's side of NEW-4. `install.sh --force` without a version downloads the head of the channel; a pin
+# stays in force then. With a marker that a power loss had emptied the installer took the device for unpinned:
+# it selected the downloaded version and removed the marker without a word. The "release server" is a directory
+# (file://) whose channel head is a fake newer than everything on the device.
+section "install.sh --force (no version) with a damaged pin marker: the pin stays"
+SELV=$(selected)
+LV=99.0.6
+REL=$HOME/t16-release
+mkdir -p "$REL/$LV/$CCT_PLATFORM_T"
+cp "$CCT_FAKES/good-$LV" "$REL/$LV/$CCT_PLATFORM_T/claude"
+printf '{"version": "%s", "platforms": {"%s": {"checksum": "%s", "size": %s}}}\n' "$LV" "$CCT_PLATFORM_T" \
+	"$(sha256sum <"$REL/$LV/$CCT_PLATFORM_T/claude" | cut -d' ' -f1)" "$(stat -c %s "$REL/$LV/$CCT_PLATFORM_T/claude")" >"$REL/$LV/manifest.json"
+echo "$LV" | tee "$REL/latest" >"$REL/stable" # whichever channel Claude's settings name
+run_cap force-use claude-termux use "$SELV"
+assert_rc "use $SELV exits 0" 0
+: >"$RT/.pinned"
+run_cap force env CLAUDE_TERMUX_DOWNLOAD_BASE="file://$REL" bash /repo/install.sh --force
+show "$LASTLOG" 14
+assert_rc "install.sh --force exits 0" 0
+assert_contains "the channel head $LV was downloaded" "$SOUT" "claude-termux: Claude Code $LV downloaded and verified"
+assert_eq "still pinned to $SELV: the marker is written again" "$(pinned)" "$SELV"
+assert_eq ".selected = $SELV" "$(selected)" "$SELV"
+assert_contains "the damage is reported" "$SERR" "$(pin_warn "$SELV")"
+assert_contains "the installer says that $LV waits" "$SOUT" \
+	"claude-termux: note: Claude Code is pinned to $SELV (claude-termux use); $LV was downloaded but is not used until you run: claude-termux unpin"
+assert_contains "the summary names the pinned version" "$SOUT" "claude-termux: Claude Code $SELV is installed" \
+	"claude-termux:   pinned:   Claude Code $SELV stays in use until you run: claude-termux unpin"
+check "$LV waits on disk" test -f "$VERS/$LV"
+check_not "$LV was not made runnable" test -e "$RT/$LV"
+run_cap force-v claude --version
+assert_contains "start runs $SELV" "$SOUT" "$SELV (Claude Code)"
+rm -rf "$REL"
 
 section "install.sh VERSION is a new explicit choice: it removes the pin"
 if [ ! -e "$RT/.pinned" ]; then

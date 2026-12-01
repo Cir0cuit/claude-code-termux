@@ -844,9 +844,15 @@ step_claude() {
 # adopt is called with BASH_ENV empty (LAU-3): it is a bash script, and a BASH_ENV file that prints would end
 # up in the version string we capture.
 step_adopt() {
-  local sel='' rc=0
+  local sel='' rc=0 pinned=0
   cct_read_pin
-  if [ -n "$VER" ] && { [ -n "$TARGET" ] || [ -z "$CCT_PIN" ]; }; then
+  cct_read_selected
+  # NEW-4: a marker that exists but holds no version (cut short by a power loss) still pins the selected version:
+  # `adopt --launch` writes it again and says so, where `adopt --select` would end the pin without a word.
+  if [ -n "$CCT_PIN" ] || { [ -n "$CCT_SEL" ] && { [ -e "$CCT_RT/.pinned" ] || [ -L "$CCT_RT/.pinned" ]; }; }; then
+    pinned=1
+  fi
+  if [ -n "$VER" ] && { [ -n "$TARGET" ] || [ "$pinned" = 0 ]; }; then
     step "Preparing Claude Code $VER for Termux (start-up check)..."
     # The requested version must end up selected even if another file on disk is newer. An explicit target is
     # a new explicit choice: a pin set with `claude-termux use` ends here (adopt --select without --pin).
@@ -872,10 +878,14 @@ step_adopt() {
 # launcher in place nothing is downloaded again (U9). Not fatal.
 # SEC-1: it runs from $HOME, never from the directory the installer was started in (the official installer
 # changes to its download directory for the same call): a project's .claude/settings.json must not be read.
+# --foreground: no process group of its own, so a Ctrl-C or a hang-up reaches `claude install` as well (LAU-2).
+# In a group of its own it never saw the signal, and the installer's trap ran only when the command was over
+# (about 90 s when the network hangs; the limit is 600 s). The braces keep bash's own line about a command that a
+# signal ended ("Hangup ...", "Terminated ...") off the terminal.
 step_register() {
   local -a args=(install)
   [ -z "$TARGET" ] || args+=("$TARGET")
-  if (cd -- "$HOME" && exec timeout -s KILL 600 "$PREFIX/bin/claude" "${args[@]}") < /dev/null >> "$CCT_LOG" 2>&1; then
+  if { (cd -- "$HOME" && exec timeout --foreground -s KILL 600 "$PREFIX/bin/claude" "${args[@]}") < /dev/null >> "$CCT_LOG" 2>&1; } 2> /dev/null; then
     return 0
   fi
   warn "'claude ${args[*]}' did not finish cleanly; this is harmless (Claude registers itself at its first update check)"
@@ -926,8 +936,9 @@ main() {
   # NEW-2: explicit traps instead of bash's own "run the EXIT trap when a signal ends the shell", which it
   # skips more often than not for a SIGHUP that arrives while it waits in a command substitution. With a trap
   # the lock and the stage directory are removed whenever the session is closed, Ctrl-C is pressed or the
-  # installer is killed; a partial download is kept (D5). While a foreground command runs, bash runs the trap
-  # when that command ends; the long download is waited for with the wait builtin, which returns at once.
+  # installer is killed; a partial download is kept (INS-3). While a foreground command runs, bash runs the trap
+  # when that command ends; the long download is waited for with the wait builtin, which returns at once, and
+  # apt and `claude install` stay in the installer's process group, where the terminal's signal reaches them too.
   # (A hang-up often comes twice - from the kernel and from the session's shell: nothing may interrupt the exit.)
   trap 'trap "" HUP INT TERM; DIED=1; exit 129' HUP
   trap 'trap "" HUP INT TERM; DIED=1; exit 130' INT

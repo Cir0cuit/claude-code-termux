@@ -439,7 +439,8 @@ pristine file changes.
 `--select <ver> [--force] [--pin]`: the version must have a pristine file or a runnable copy, else exit 1 with
 `claude: Claude Code <ver> is not on this device - install it first with: claude install <ver>   (or: bash
 install.sh <ver>)`. It is adopted if needed (gate applies unless `--force`). With `--pin` the pin marker is written
-first (temp, fsync, rename); without it an existing pin is removed (the installer's explicit `install.sh VERSION`
+first (temp, fsync, rename; a marker that is not a regular file is removed before, and `mv -T` never moves the new
+one into a directory); without it an existing pin is removed (the installer's explicit `install.sh VERSION`
 is a new explicit choice). `.selected` gets the **newest** mtime among all candidate pristine files, so no file on
 disk looks newer: pinned, that keeps the launcher on its fast path; not pinned, the choice holds until Claude's
 updater writes a new file.
@@ -558,12 +559,19 @@ Environment: `CLAUDE_TERMUX_ALLOW_ROOT=1`, `CLAUDE_TERMUX_DOWNLOAD_BASE` (defaul
    - curl runs in the background and the installer `wait`s, with traps on HUP/INT/TERM (exit 129/130/143): a closed
      session or Ctrl-C ends curl, removes the lock and the stage directory, keeps the partial file (NEW-2);
    - verify, chmod 755, `mv` to `$VERS/<ver>.tmp.<pid>.cct`, then rename to `$VERS/<ver>`.
-7. **Select:** with an explicit target, `adopt --select <ver>` (gate; a pin is removed: `note: the pin on P was
-   removed`); without one, `adopt --launch` (a pin stays; with `--force` the downloaded channel head waits:
-   `note: Claude Code is pinned to P (claude-termux use); <ver> was downloaded but is not used until you run:
-   claude-termux unpin`). On failure: diagnostic, non-zero exit, files left in place.
+7. **Select:** with an explicit target, or when nothing is pinned, `adopt --select <ver>` (gate; a pin is removed:
+   `note: the pin on P was removed`). Without a target and while pinned, `adopt --launch`: the pin stays, and with
+   `--force` the downloaded channel head waits (`note: Claude Code is pinned to P (claude-termux use); <ver> was
+   downloaded but is not used until you run: claude-termux unpin`). A pin marker that holds no version counts as
+   a pin here too when a version is selected (NEW-4): `adopt --launch` then repairs it with its warning. When
+   step 6 was skipped (already installed), `adopt --launch` as well. On failure: diagnostic, non-zero exit, files
+   left in place.
 8. **Register** like the official installer: `claude install [<target>]` through our stub, started in `$HOME`
-   (never in the caller's directory, SEC-1), with a 600 s limit, not fatal. With our launcher present this only
+   (never in the caller's directory, SEC-1), with a 600 s limit, not fatal. `timeout --foreground` keeps the
+   command in the installer's process group, so a Ctrl-C or a hang-up reaches it too (LAU-2): Claude Code 2.1.333
+   then exits within a second and the installer's trap runs. (In a process group of its own the command never saw
+   the signal, and the installer reacted only when it was over: about 90 s when the network hangs.) With our
+   launcher present this only
    records `installMethod: native` and the channel; nothing is re-downloaded when the target is on disk (U9, U12).
    Skipped when step 6 found Claude Code already installed.
 9. **Settle:** `adopt --launch` again (a no-op unless `claude install` downloaded something else), so that the
@@ -593,7 +601,9 @@ linker can load it now` (repair switches back).
 
 **Uninstall** removes only our stubs (by marker; a file the installer had set aside is restored), the libexec
 directory, `claude-termux`, glue links that still point where we pointed them and that no package owns, `$RT`, the
-installer's `~/.claude/downloads/cct-*` files and a download lock that no running installer holds, and leftovers of
+installer's `~/.claude/downloads/cct-*` files, the PID-named partial downloads of release 0.1.0 there
+(`claude-<ver>-<platform>.<pid>[.zst]`, when that process is gone; INS-4), a download lock that no running
+installer holds, and leftovers of
 killed runs in `$PREFIX/tmp` and `$TMPDIR` (stage directories that contain our payload or are empty, gate
 directories of dead adopts, doctor directories, self-update downloads; NEW-6). `--purge` also removes, in `$VERS`,
 the version-named files and `*.tmp.*` files (then `rmdir`; foreign files keep the directory: `kept <VERS> ...`), and
@@ -665,6 +675,14 @@ fixed in 0.2.0 unless noted.
 | NEW-5 | While pinned, re-downloading the pinned version deleted the waiting one. | Prune measures against the runnable copy. |
 | NEW-6 | Uninstall left temp directories of killed runs. | Removed with content checks. |
 | TST-* | Test gaps (gate crash detection, compressed path, pin, checksum, damaged installer, set-aside, environment, upstream drift, atomic `.selected`, CI). | Tests added; see tests/README.md. |
+
+Comments in `tests/` also cite the work items of the 0.2.0 fix plan ("FIXES A<n>"), which grouped these findings:
+A1 = SEC-1; A2 = INS-1; A3 = LAU-1; A4 = LAU-2 and DEV-5; A5 = DEV-1; A6 = DEV-2; A7 = the pin (UPD-1, UPD-2, and
+UPD-6: `claude-termux use` had no test); A8 = UPD-3; A9 = INS-2, INS-3, INS-4, INS-7; A10 = INS-5; A11 = INS-6;
+A12 = the smaller items (INS-8, INS-9, LAU-3 to LAU-8, SEC-2, DEV-3, DEV-4). The numbered test gaps are TST-1
+gate crash detection, TST-2 and TST-3 CI, TST-4 compressed path, TST-5 pin, TST-6 checksum, TST-7 damaged
+installer, TST-8 set-aside, TST-9 environment, TST-10 upstream drift, TST-11 atomic `.selected`; names such as
+T-GATE, T-ZST or T-INSTALLER are that plan's labels for the groups of checks that close them.
 
 ## Known gaps
 

@@ -53,12 +53,17 @@ run_cap v2 claude --version
 assert_contains "claude --version" "$SOUT" "$V"
 
 # NEW-6: what killed runs leave behind. Nothing ever cleans $PREFIX/tmp on Android, so uninstall removes what is
-# recognisably ours there (and the stolen-lock directory in ~/.claude/downloads) - and nothing else.
+# recognisably ours there (and the stolen-lock directory in ~/.claude/downloads) - and nothing else. INS-4: the
+# same for the partial downloads of an interrupted 0.1.0 installer.
 section "claude-termux uninstall --purge (with the leftovers of killed runs, NEW-6)"
 TMPB=${TMPDIR:-$P/tmp}
 DL=$HOME/.claude/downloads
+# LEGACY: partial downloads in the naming of claude-code-termux 0.1.0, claude-<ver>-<platform>.<pid>[.zst]. Its
+# installer left them behind when the session was closed or it was killed, and an upgrade does not look for them.
+LEGACY=$DL/claude-$V-$CCT_PLATFORM_T
 OURS=("$TMPB/claude-code-termux.AbCdEf" "$TMPB/claude-code-termux.EmPtY1" "$TMPB/claude-gate.999999.abcdef"
-	"$TMPB/claude-doctor.abcdef" "$TMPB/claude-code-termux-installer.abcdef" "$DL/cct.lock.stale.999999" "$DL/cct.lock")
+	"$TMPB/claude-doctor.abcdef" "$TMPB/claude-code-termux-installer.abcdef" "$DL/cct.lock.stale.999999" "$DL/cct.lock"
+	"$LEGACY.999999" "$LEGACY.999998.zst")
 mkdir -p "$TMPB/claude-code-termux.AbCdEf" "$TMPB/claude-code-termux.EmPtY1" "$TMPB/claude-gate.999999.abcdef/home" \
 	"$TMPB/claude-doctor.abcdef" "$DL/cct.lock.stale.999999" "$DL/cct.lock"
 # a stage directory holds the embedded files; one that was killed right after mktemp is empty
@@ -67,18 +72,25 @@ touch "$TMPB/claude-code-termux.AbCdEf/launcher.orig" "$TMPB/claude-doctor.abcde
 # the lock of an installer that is gone; its pid now belongs to another live process (this script): the start
 # time recorded with it does not match
 printf '%s\n1\n' "$$" >"$DL/cct.lock/pid"
-# not ours although the names match the patterns, or in use (the "adopt" with this script's pid is alive)
+head -c 100000 /dev/zero >"$LEGACY.999999"
+head -c 100000 /dev/zero >"$LEGACY.999998.zst"
+# not ours although the names match the patterns, or in use (the "adopt" with this script's pid is alive; so is
+# the "0.1.0 installer" with that pid; a name without a pid is the official installer's download)
 NOTOURS=("$TMPB/claude-code-termux.backup/mine.txt" "$TMPB/claude-doctor.notes1/mine.txt" "$TMPB/claude-gate.$$.inuse1/home"
-	"$DL/other-file")
+	"$DL/other-file" "$LEGACY.$$" "$LEGACY" "$LEGACY.999999.txt")
 mkdir -p "$TMPB/claude-code-termux.backup" "$TMPB/claude-doctor.notes1" "$TMPB/claude-gate.$$.inuse1/home"
-touch "$TMPB/claude-code-termux.backup/mine.txt" "$TMPB/claude-doctor.notes1/mine.txt" "$DL/other-file"
+touch "$TMPB/claude-code-termux.backup/mine.txt" "$TMPB/claude-doctor.notes1/mine.txt" "$DL/other-file" \
+	"$LEGACY.$$" "$LEGACY" "$LEGACY.999999.txt"
 run_cap purge claude-termux uninstall --purge
 show "$LASTLOG" 22
 assert_rc "uninstall --purge exits 0" 0
 for f in "${OURS[@]}"; do check_not "leftover removed: $f" test -e "$f"; done
 assert_not_contains "a recycled pid in the download lock is not taken for a running installer" "$OUT" "an installer is running"
+assert_contains "the removal of a 0.1.0 partial download is reported" "$SOUT" "claude-termux: removed $LEGACY.999999" \
+	"claude-termux: removed $LEGACY.999998.zst"
 for f in "${NOTOURS[@]}"; do check "kept (not ours, or in use): $f" test -e "$f"; done
-rm -rf "${TMPB:?}/claude-code-termux.backup" "${TMPB:?}/claude-doctor.notes1" "${TMPB:?}/claude-gate.$$.inuse1" "${DL:?}/other-file"
+rm -rf "${TMPB:?}/claude-code-termux.backup" "${TMPB:?}/claude-doctor.notes1" "${TMPB:?}/claude-gate.$$.inuse1" "${DL:?}/other-file" \
+	"$LEGACY.$$" "$LEGACY" "$LEGACY.999999.txt"
 rmdir "$DL" 2>/dev/null
 check_not "versions/ removed" test -e "$VERS"
 check_not "~/.cache/claude removed" test -e "$HOME/.cache/claude"

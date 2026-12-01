@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# T07: launcher self-heal (SPEC section 4) and `claude-termux repair`; a dual preload that the Android linker
-# cannot load is switched off instead of being blamed on Claude (DEV-1, FIXES A5).
+# T07: launcher self-heal (docs/DESIGN.md, "Launcher algorithm") and `claude-termux repair`; a dual preload that
+# the Android linker cannot load is switched off instead of being blamed on Claude (DEV-1, FIXES A5).
 . /t/container/lib.sh
 CUR=$(current_version)
 load_config

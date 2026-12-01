@@ -11,6 +11,7 @@
 #   (92) or is killed (137) is resumed like any other interruption, on the compressed and on the uncompressed file;
 #   SIGHUP to the installer's process group removes lock and stage directory and keeps the partial file; a
 #   signalled installer leaves no curl behind; the curl of a SIGKILLed installer is ended by the next run.
+#   A hang-up while the installer runs its last step, `claude install`, ends that command and the installer at once.
 . /t/container/lib.sh
 V=$CCT_OLD
 DL=$HOME/.claude/downloads
@@ -278,6 +279,45 @@ else
 		assert_eq "during the manifest request, trial $i: exit 129, stage directory removed, no curl left" "$REPLY" \
 			"exit=129 lock=removed stage-dirs=0 curl=0"
 	done
+	# While the installer runs its last step, `claude install` (limit 600 s; Claude needs about 90 s for it when the
+	# network hangs). That command ran in a process group of its own: the hang-up - or a Ctrl-C - never reached
+	# it, and the installer noticed the signal only when the command was over (LAU-2). The fake release's `install`
+	# takes 120 s here; after the hang-up the installer has to be gone at once, and its `claude install` with it.
+	if [ -z "${CCT_FAKE_RELEASE:-}" ]; then
+		skip "SIGHUP while 'claude install' runs: no fake release in the mirror (${CCT_FAKES_NOTE:-no fake binaries})"
+	else
+		FR=$CCT_FAKE_RELEASE
+		reg_procs() { pgrep -f "/$FR install" 2>/dev/null; }
+		rm -rf "$DL"
+		mirror_fault_clear
+		set -m
+		CCT_FAKE_INSTALL_SLEEP=120 "${DEFSIG[@]}" bash /repo/install.sh "$FR" </dev/null >"$OUTD/hupreg.out" 2>&1 &
+		HPG=$!
+		set +m
+		for _ in $(seq 1500); do
+			reg_procs >/dev/null && break
+			kill -0 "$HPG" 2>/dev/null || break
+			sleep 0.2
+		done
+		if ! reg_procs >/dev/null; then
+			bad "while 'claude install' runs: the installer did not get there (see hupreg.out)"
+			kill -KILL -- "-$HPG" 2>/dev/null
+			wait "$HPG" 2>/dev/null
+		else
+			sleep 0.5
+			t0=$SECONDS
+			hup_state
+			assert_eq "while 'claude install' runs: exit 129, stage directory removed" "$REPLY" \
+				"exit=129 lock=removed stage-dirs=0 curl=0"
+			assert_lt "while 'claude install' runs: the installer ends at once, not when the command is over (seconds)" \
+				"$((SECONDS - t0))" 30
+			check_not "while 'claude install' runs: no 'claude install' is left behind" reg_procs
+			assert_not_contains "no shell job message about the ended command" "$(cat "$OUTD/hupreg.out")" "Hangup" "Terminated"
+			assert_eq "the release was installed before the hang-up" "$(selected)" "$FR"
+		fi
+		pkill -KILL -f "/$FR install" 2>/dev/null
+		purge hupreg
+	fi
 fi
 
 # NEW-1: a signal that reaches only the installer (kill PID) must not leave its curl running: the lock is gone

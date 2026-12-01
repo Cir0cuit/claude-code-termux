@@ -624,10 +624,6 @@ read_pin() {
   fi
   if [ -n "$CUR" ]; then
     cct_warn "the pin marker $RT/.pinned was damaged; Claude Code $CUR stays pinned - to end the pin run: claude-termux unpin"
-    # something that is not a regular file cannot be replaced by the rename in write_pin
-    if [ -L "$RT/.pinned" ] || [ ! -f "$RT/.pinned" ]; then
-      rm -rf -- "${RT:?}/.pinned"
-    fi
     write_pin "$CUR" || true
   else
     cct_warn "the pin marker $RT/.pinned was damaged and no version is selected; pin removed"
@@ -637,9 +633,14 @@ read_pin() {
 
 write_pin() {
   local t="$RT/.pinned.tmp.$$"
+  # A marker that is not a regular file (a directory) cannot be replaced by the rename: without -T mv puts the new
+  # marker INTO it and reports success.
+  if [ -L "$RT/.pinned" ] || { [ -e "$RT/.pinned" ] && [ ! -f "$RT/.pinned" ]; }; then
+    rm -rf -- "${RT:?}/.pinned"
+  fi
   # NEW-4: the data must be on disk before the rename, or a power loss leaves an empty marker
   if printf '%s\n' "$1" > "$t" 2>/dev/null && { sync -- "$t" 2>/dev/null 3>&- || true; } &&
-    mv -f -- "$t" "$RT/.pinned"; then
+    mv -T -f -- "$t" "$RT/.pinned"; then
     PIN=$1
     return 0
   fi
@@ -649,7 +650,7 @@ write_pin() {
 }
 
 drop_pin() {
-  rm -f -- "$RT/.pinned"
+  rm -rf -- "${RT:?}/.pinned" # -r: a marker that is a directory must go as well
   PIN=''
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-code-termux docker test suite (SPEC sections 9 and 11). See tests/README.md.
+# claude-code-termux docker test suite. See tests/README.md.
 #
 # usage: tests/run.sh [--arch x86_64|aarch64] [--keep] [--list] [--offline] [--rebuild-base] [test-id ...]
 #   test-id: T01..T19 (also t1, 1, T4 ...). Default: every test marked "default" (not T13, T15).
