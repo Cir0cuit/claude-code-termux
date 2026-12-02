@@ -23,6 +23,7 @@ declare -A TEST_DESC=() TEST_DEFAULT=() TEST_TAGS=()
 #                    SKIP when upstream cannot be reached or its "latest" is not NEW
 #         "upstream" reaches the real release server through `claude install` without downloading when upstream
 #                    "latest" = NEW; SKIP when upstream "latest" is known and differs from NEW
+# shellcheck disable=SC2329 # called by the files in cases/, which are sourced below (shellcheck 0.11 cannot see that)
 register() { TEST_IDS+=("$1"); TEST_DESC[$1]=$2; TEST_DEFAULT[$1]=$3; TEST_TAGS[$1]=${4:-}; }
 has_tag() { [[ " ${TEST_TAGS[$1]} " == *" $2 "* ]]; }
 for f in "$TESTS_DIR"/cases/t[0-9][0-9]-*.sh; do

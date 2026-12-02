@@ -3274,8 +3274,9 @@ usage_error() {
 }
 
 # Runs from `trap cleanup EXIT`. shellcheck only follows a trap to the end of the file, which is unreachable
-# now that cct_run ends in an explicit exit - hence the directive.
-# shellcheck disable=SC2317
+# now that cct_run ends in an explicit exit - hence the directive (SC2317 up to shellcheck 0.10, SC2329 "this
+# function is never invoked" from 0.11).
+# shellcheck disable=SC2317,SC2329
 cleanup() {
   local rc=$? f
   trap '' HUP INT TERM # a second signal must not cut the clean-up short
