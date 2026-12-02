@@ -565,6 +565,7 @@ cct_apt() {
 # The output of the last such run is kept in CCT_UPDATE_OUT (and appended to $CCT_LOG) for the checks below.
 CCT_UPDATE_OUT=
 CCT_MIRROR_HOST=
+CCT_MIRROR_URL=
 cct_lists_ok() { # RC: exit status of the run whose output is in CCT_UPDATE_OUT
   printf '%s\n' "$CCT_UPDATE_OUT" >> "${CCT_LOG:-/dev/null}" 2>/dev/null || true
   [ "$1" -eq 0 ] || return 1
@@ -597,7 +598,8 @@ cct_update_locked() {
 # True when the last run failed to fetch from the main repository's mirror: the first `deb` line of sources.list
 # as that run left it (pkg rewrites the file when it picks a mirror). A failure of another source (a third-party
 # repository, the glibc repository's own host) or a pkg error without a fetch does not count: another pick of
-# the main mirror cannot fix those. Sets CCT_MIRROR_HOST to the mirror's host name.
+# the main mirror cannot fix those. Sets CCT_MIRROR_URL to the mirror's URL (without a trailing /) and
+# CCT_MIRROR_HOST to its host name.
 cct_main_mirror_failed() {
   local line url='' list=$CCT_PREFIX/etc/apt/sources.list re='(https?://[^[:space:]]+)'
   [ -r "$list" ] || return 1
@@ -610,6 +612,7 @@ cct_main_mirror_failed() {
     break # pkg, too, takes the first deb line
   done < "$list"
   [ -n "$url" ] || return 1
+  CCT_MIRROR_URL=$url
   CCT_MIRROR_HOST=${url#*://}
   CCT_MIRROR_HOST=${CCT_MIRROR_HOST%%/*}
   # apt names the source in "Err:N <uri> <suite> ..." and "E:/W: Failed to fetch <uri>/dists/..."
@@ -625,32 +628,52 @@ cct_main_mirror_failed() {
   return 1
 }
 
-# True when pkg may pick a mirror other than the current one: not with TERMUX_PKG_NO_MIRROR_SELECT, and not when
-# termux-change-repo chose a single mirror (chosen_mirrors is that mirror's file, or a group of one); without
-# chosen_mirrors (or a broken link) pkg picks among all mirrors. Same rules, and for a group the same `find`, as
-# pkg's select_mirror.
+# True when `pkg --check-mirror update` may move to a mirror other than the one that just failed (CCT_MIRROR_URL,
+# set by cct_main_mirror_failed). Same rules, and for a group the same `find`, as pkg's select_mirror: never with
+# TERMUX_PKG_NO_MIRROR_SELECT; without chosen_mirrors (or with a broken link) pkg picks among all mirrors; a group
+# of several mirrors (termux-change-repo links chosen_mirrors to the group directory) may give another one. With
+# one candidate (chosen_mirrors is a mirror's file, or a group of one) pkg can only move to that mirror, which helps
+# only when it is not the failed one. Its MAIN is read from the file (not sourced: the last assignment wins, as in
+# pkg's `source`); a file we cannot read or parse counts as no other mirror.
 cct_pkg_can_pick() {
-  local chosen=$CCT_PREFIX/etc/termux/chosen_mirrors list f n=0
+  local chosen=$CCT_PREFIX/etc/termux/chosen_mirrors list f one='' n=0 line main='' q="'"
+  local re="^MAIN=(\"([^\"]*)\"|${q}([^${q}]*)${q}|([^[:space:]\"${q};#]*))([[:space:];#]|\$)"
   [ -z "${TERMUX_PKG_NO_MIRROR_SELECT-}" ] || return 1
   if [ -d "$chosen" ]; then
     list=$(find "$chosen/" -type f ! -name '*.dpkg-old' ! -name '*.dpkg-new' ! -name '*~' 2> /dev/null) || true
     while IFS= read -r f; do
-      [ -z "$f" ] || n=$((n + 1))
+      [ -z "$f" ] || { n=$((n + 1)); one=$f; }
     done <<< "$list"
-    [ "$n" -gt 1 ]
-    return
+    [ "$n" -le 1 ] || return 0
+  elif [ -f "$chosen" ]; then
+    one=$chosen
+  else
+    return 0
   fi
-  [ ! -f "$chosen" ]
+  [ -n "$one" ] && [ -r "$one" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"} # without leading blanks
+    case $line in
+      MAIN=*) main='' ;; # an assignment we cannot parse leaves no usable URL
+      *) continue ;;
+    esac
+    [[ $line =~ $re ]] && main=${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}
+  done < "$one"
+  main=${main%/}
+  [[ $main =~ ^https?://[^[:space:]]+$ ]] && [ "$main" != "$CCT_MIRROR_URL" ]
 }
 
 # INS-5: package lists. apt first; when that fails (a dead or retired mirror in sources.list) `pkg update` lets
-# Termux pick a live mirror. pkg keeps the current mirror while it answers a HEAD request for its Release file,
-# which a mirror in the middle of a sync does ("Mirror sync in progress?"), so while the main repository's
-# mirror still fails, `pkg --check-mirror update` makes pkg test the mirrors and pick again (at most 3 times;
-# its weighted random pick may return the same mirror, hence "pick again", not "another mirror").
+# Termux pick a live mirror. pkg keeps the current mirror while it answers a HEAD request for its Release file
+# (and its last update, pkgcache.bin, is at most 6 hours old), which a mirror in the middle of a sync does
+# ("Mirror sync in progress?"), so while the main repository's mirror still fails, `pkg --check-mirror update`
+# makes pkg test the mirrors and pick again (at most 3 times; its weighted random pick may return the same
+# mirror, hence "pick again", not "another mirror").
 # No rotation when it cannot help: a package lock (returned at once, so that the caller's lock message comes
-# quickly), a failed source other than the main mirror, a pkg that may not pick (cct_pkg_can_pick). A pkg that
-# does not know --check-mirror gets one (announced) attempt: its "Unknown command" carries no failed fetch.
+# quickly), a failed source other than the main mirror, a pkg that cannot move to a mirror other than the failed
+# one (cct_pkg_can_pick: after one move to a single chosen mirror, that mirror is the current one and the loop
+# stops). A pkg that does not know --check-mirror gets one (announced) attempt: its "Unknown command" carries no
+# failed fetch.
 # Returns 0 when the lists came, 2 on a lock, 1 otherwise.
 cct_update_lists() {
   local try=0

@@ -298,7 +298,8 @@ apt's output (shown by the installer when it fails) contains
 `File has unexpected size (...). Mirror sync in progress?`, `Some index files failed to download` or, later,
 `E: Unable to locate package glibc-repo`: the Termux package mirror in use delivered no usable package lists.
 Mirrors copy the main repository regularly and can be inconsistent while a copy runs; some are slow or dead.
-`pkg update` alone often does not help, because pkg keeps the current mirror as long as it answers at all.
+`pkg update` alone often does not help: pkg keeps the current mirror as long as it answers at all and its last
+update is less than 6 hours old (only after that does `pkg update` test the mirrors and pick again by itself).
 
 What the installer (and `claude-termux repair`) does by itself: when `apt-get update` fails it runs `pkg update`;
 when the main repository's mirror still fails, it asks pkg to test the mirrors and pick again
@@ -308,8 +309,9 @@ when the main repository's mirror still fails, it asks pkg to test the mirrors a
 
 It does not do that
 - for a failing third-party repository: fix or remove that source in `$PREFIX/etc/apt/sources.list.d/`;
-- when pkg may not choose: a single mirror, or a group with one mirror, was chosen with `termux-change-repo`, or
-  `TERMUX_PKG_NO_MIRROR_SELECT` is set.
+- when pkg may not choose: the failed mirror is the single mirror, or the only mirror of the group, chosen with
+  `termux-change-repo`, or `TERMUX_PKG_NO_MIRROR_SELECT` is set. When `sources.list` names another mirror than
+  the chosen one, the installer asks pkg once, and pkg moves to the chosen mirror.
 
 An older pkg that does not know `--check-mirror` gets one attempt only.
 

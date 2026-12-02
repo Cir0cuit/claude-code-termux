@@ -438,7 +438,7 @@ if [ -n "${CCT_UPSTREAM_STABLE:-}" ]; then
 	stable_now=$(curl -fsS --max-time 20 https://downloads.claude.ai/claude-code-releases/stable 2>/dev/null) || stable_now=
 	[[ $stable_now =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || stable_now=$CCT_UPSTREAM_STABLE
 else
-	stable_now= # offline run
+	stable_now= # the suite could not reach the release server when it started
 fi
 if [ -n "$stable_now" ] && [ "$stable_now" != "$V" ]; then
 	skip "bare install with autoUpdatesChannel=stable: upstream stable is $stable_now, not $V (Claude's own 'claude install' would download it)"

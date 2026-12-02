@@ -10,8 +10,13 @@
 #    `apt-get` and `pkg` (shim directory first in PATH) that log their calls and follow a plan, one action per
 #    update call: a mid-sync main mirror rotated away from with `pkg --check-mirror update`; three bad picks in a
 #    row; a failing third-party source (no rotation); a lock reported by `apt-get update` (no pkg call at all);
-#    a pkg that does not know --check-mirror (one call, no more); a pkg that may not pick another mirror (a single
-#    mirror chosen with termux-change-repo, a group of one, TERMUX_PKG_NO_MIRROR_SELECT): no --check-mirror call.
+#    a pkg that does not know --check-mirror (one call, no more); a pkg that may not pick another mirror (the failed
+#    mirror is the single mirror, or the only one of a group, chosen with termux-change-repo; TERMUX_PKG_NO_MIRROR_SELECT):
+#    no --check-mirror call; a single chosen mirror (or group of one) other than the failed one: one call, no more.
+#    Mirror groups are made as termux-change-repo makes them: chosen_mirrors is a symlink to the group directory.
+#    Every plan except the mid-sync one (which needs the real update at its end) is padded with failing actions:
+#    an extra call of a regressed product fails in place instead of running the real update (which would install
+#    the runtime and break every later section).
 . /t/container/lib.sh
 bootstrap_second_stage
 check_not "pristine: no Termux glibc yet" test -e "$P/glibc/lib/libc.so.6"
@@ -165,13 +170,26 @@ ROT="did not deliver its package lists (it may be synchronising); asking pkg to 
 # termux-change-repo's choice: a link to one mirror file or to a group directory; absent in the image (all mirrors)
 CHOSEN=$P/etc/termux/chosen_mirrors
 mkdir -p "$P/etc/termux"
-printf 'WEIGHT=1\nMAIN="https://one.mirror.invalid/termux-main"\n' >"$HOME/one-mirror"
+# mirror A: the URL the stand-in pkg writes when it "picks" one.mirror.invalid (sync HOST), so that the product sees
+# A in sources.list after such a pick
+ONE_URL=https://one.mirror.invalid/termux/apt/termux-main
+printf '# sourced by pkg\nWEIGHT=1\nMAIN="%s"\n' "$ONE_URL" >"$HOME/one-mirror"
+G=$HOME/mirror-groups # group directories live elsewhere; chosen_mirrors links to one (as termux-change-repo does)
+mkdir -p "$G/several/sub" "$G/one"
+cp "$HOME/one-mirror" "$G/several/one"
+cp "$HOME/one-mirror" "$G/several/sub/two" # pkg counts with find, subdirectories included
+# a group of one: pkg's find skips dpkg's and editors' leftovers (counted, they would make it a group of two);
+# its file is written the other ways pkg's `source` reads: single quotes, trailing /, the last assignment wins
+printf "WEIGHT=1\nMAIN=https://old.mirror.invalid/x\nMAIN='%s/'\n" "$ONE_URL" >"$G/one/one"
+for f in one.dpkg-old one.dpkg-new one~; do
+	printf 'WEIGHT=1\nMAIN="https://%s.mirror.invalid/termux-main"\n' "${f//[.~]/-}" >"$G/one/$f"
+done
 FINAL1="claude-termux: could not install the required Termux packages (glibc-repo, glibc, termux-exec-glibc)."
 FINAL2="claude-termux: Check the network connection, run 'pkg update' and then this installer again."
 HINT="termux-change-repo"
 
 section "mirror rotation: apt-get update reports a package lock (INS-7 path, no pkg call)"
-shim_setup lock
+shim_setup lock lock lock lock lock lock
 touch "$SH/install-lock"
 run_cap rot-lock env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
 show "$LASTLOG" 8
@@ -201,7 +219,7 @@ assert_contains "pkg's output went to the installer's log" "$(cat "${TMPDIR:-$P/
 nothing_installed
 
 section "mirror rotation: a third-party source fails, the main mirror is fine (no rotation)"
-shim_setup third third
+shim_setup third third third third third third
 run_cap rot-third env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
 show "$LASTLOG" 8
 assert_eq "calls: apt-get update and pkg update only, no pkg --check-mirror" "$(shim_calls)" "apt-get update|pkg update -y"
@@ -209,12 +227,9 @@ assert_not_contains "no mirror rotation" "$SOUT" "$ROT"
 nothing_installed
 
 section "mirror rotation: a pkg that does not know --check-mirror (one call, no more)"
-# also: a chosen mirror group with several mirrors (one of them in a subdirectory: pkg counts with find) rotates
-mkdir -p "$CHOSEN/sub"
-cp "$HOME/one-mirror" "$CHOSEN/one"
-cp "$HOME/one-mirror" "$CHOSEN/sub/two"
-cp "$HOME/one-mirror" "$CHOSEN/three.dpkg-old" # not a mirror for pkg
-shim_setup sync "sync bad-0.mirror.invalid" unknown
+# also: a chosen mirror group (a link to a directory) with several mirrors, one of them in a subdirectory, rotates
+ln -s "$G/several" "$CHOSEN"
+shim_setup sync "sync bad-0.mirror.invalid" unknown unknown unknown unknown
 run_cap rot-unknown env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
 show "$LASTLOG" 10
 assert_rc "install.sh exits 1" 1
@@ -224,13 +239,16 @@ assert_contains "the one attempt is announced" "$SOUT" "claude-termux: the packa
 assert_not_contains "no second attempt" "$SOUT" "(2/3)"
 assert_contains "the final message names termux-change-repo" "$SERR" "$FINAL1" "$HINT"
 nothing_installed
-rm -rf "$CHOSEN"
+rm -f "$CHOSEN"
 
-# pkg's select_mirror keeps the current mirror when it may not choose: then a --check-mirror call cannot help
-no_pick_case() { # NAME [env assignments...]: run the installer on a mid-sync main mirror; expect no rotation
+# pkg's select_mirror keeps the current mirror when it may not choose: then a --check-mirror call cannot help.
+# With one chosen mirror pkg may only move to it, so these cases hold only while sources.list names that very mirror
+# (A) when the installer looks: no_pick_case puts A there (the stand-ins' plain `sync` leaves sources.list alone).
+no_pick_case() { # NAME [env assignments...]: run the installer on a mid-sync main mirror A; expect no rotation
 	local name=$1
 	shift
 	shim_setup sync sync sync sync sync # extra calls (the old product made three more) fail the same way
+	echo "deb $ONE_URL stable main" >"$P/etc/apt/sources.list"
 	run_cap "rot-nopick-$name" env "$@" PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
 	show "$LASTLOG" 8
 	assert_rc "install.sh exits 1" 1
@@ -239,17 +257,31 @@ no_pick_case() { # NAME [env assignments...]: run the installer on a mid-sync ma
 	assert_contains "the final message names termux-change-repo" "$SERR" "$FINAL1" "$HINT"
 	nothing_installed
 }
-section "mirror rotation: a single mirror chosen with termux-change-repo (no --check-mirror call)"
+# pkg moves to the one chosen mirror A when another mirror B failed: one announced call, then A is the current mirror
+one_pick_case() { # NAME
+	shim_setup sync "sync b.mirror.invalid" "sync one.mirror.invalid" sync sync sync
+	run_cap "rot-onepick-$1" env PATH="$SH:$PATH" bash /repo/install.sh --wrapper-only
+	show "$LASTLOG" 10
+	assert_rc "install.sh exits 1" 1
+	assert_eq "calls: exactly one pkg --check-mirror update (it moves to A, which fails too)" "$(shim_calls)" \
+		"apt-get update|pkg update -y|pkg --check-mirror update"
+	assert_contains "the one call is announced, naming the failed mirror B" "$SOUT" "claude-termux: the package mirror b.mirror.invalid $ROT (1/3)..."
+	assert_not_contains "no second call: the one chosen mirror is now the current one" "$SOUT" "(2/3)"
+	assert_contains "the final message names termux-change-repo" "$SERR" "$FINAL1" "$HINT"
+	nothing_installed
+}
+section "mirror rotation: the single chosen mirror is the one that failed (no --check-mirror call)"
 ln -s "$HOME/one-mirror" "$CHOSEN"
 no_pick_case single
+section "mirror rotation: a single mirror A is chosen, sources.list names another mirror B (one call)"
+one_pick_case single
 rm -f "$CHOSEN"
-section "mirror rotation: a mirror group with one mirror (no --check-mirror call)"
-mkdir -p "$CHOSEN"
-cp "$HOME/one-mirror" "$CHOSEN/one"
-cp "$HOME/one-mirror" "$CHOSEN/one.dpkg-new" # leftovers of dpkg and editors are no mirrors for pkg
-cp "$HOME/one-mirror" "$CHOSEN/one~"
+section "mirror rotation: the only mirror of the chosen group is the one that failed (no --check-mirror call)"
+ln -s "$G/one" "$CHOSEN"
 no_pick_case group1
-rm -rf "$CHOSEN"
+section "mirror rotation: a group of one mirror A is chosen, sources.list names another mirror B (one call)"
+one_pick_case group1
+rm -f "$CHOSEN"
 section "mirror rotation: TERMUX_PKG_NO_MIRROR_SELECT is set (no --check-mirror call)"
 no_pick_case noselect TERMUX_PKG_NO_MIRROR_SELECT=1
 rm -rf "$SH"

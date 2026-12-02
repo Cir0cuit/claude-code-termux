@@ -515,20 +515,22 @@ Environment: `CLAUDE_TERMUX_ALLOW_ROOT=1`, `CLAUDE_TERMUX_DOWNLOAD_BASE` (defaul
    lets Termux pick a live mirror and is judged the same way (INS-5) -, `glibc-repo` if `glibc` is not yet
    installable, `update` again, `install --no-install-recommends glibc termux-exec-glibc`, plus `termux-exec` and
    `curl` if missing. Mirror rotation (INS-5): pkg keeps a mirror that answers its availability check (a HEAD
-   request for `Release`), which a mirror in the middle of a sync does ("Mirror sync in progress?"). So while the
+   request for `Release`) while its last update (`pkgcache.bin`) is at most 6 hours old, else it tests the mirrors
+   and picks again by itself; a mirror in the middle of a sync answers ("Mirror sync in progress?"). So while the
    fetch from the main repository's mirror (the first `deb` line of `sources.list`) still fails,
    `pkg --check-mirror update` makes pkg pick again (its weighted random pick may return the same mirror), at most
    3 times, each announced (`the package mirror <host> did not deliver its package lists (it may be
    synchronising); asking pkg to pick a mirror again (n/3)...`). No rotation for a failed third-party or glibc
-   source, when pkg may not choose (`TERMUX_PKG_NO_MIRROR_SELECT`, or a single mirror or a group of one chosen with
-   `termux-change-repo`; a group is counted with pkg's own `find`), or when an update reports a package lock (then
-   the step stops at once - after `apt-get update` already, without calling pkg - and without an install attempt,
-   with the lock message below); a pkg without `--check-mirror` gets one announced attempt. When the lists still
-   did not come, the step warns, tries to install all the same and, failing that, ends with its final message,
-   which names `termux-change-repo`. Installed packages are skipped, so a re-run is fast and works offline. A held
-   package lock (apt waits up to 300 s for the one that installing needs) ends with
-   `another pkg/apt process is running ...` instead of the network hint (INS-7). With pacman: no installation,
-   require `glibc` + `termux-exec-glibc`.
+   source, when pkg may not choose (`TERMUX_PKG_NO_MIRROR_SELECT`, or the failed mirror is the single mirror, or
+   the only one of a group, chosen with `termux-change-repo`; a group is counted with pkg's own `find`; when
+   `sources.list` names another mirror than the chosen one, pkg is asked once and moves to it), or when an update
+   reports a package lock (then the step stops at once - after `apt-get update` already, without calling pkg -
+   and without an install attempt, with the lock message below); a pkg without `--check-mirror` gets one
+   announced attempt. When the lists still did not come, the step warns, tries to install all the same and,
+   failing that, ends with its final message, which names `termux-change-repo`. Installed packages are skipped,
+   so a re-run is fast and works offline. A held package lock (apt waits up to 300 s for the one that installing
+   needs) ends with `another pkg/apt process is running ...` instead of the network hint (INS-7). With pacman: no
+   installation, require `glibc` + `termux-exec-glibc`.
 3. **Runtime glue** (shared with `claude-termux repair`): the links of the layout above, idempotent, never
    overwriting a non-symlink file in `$PREFIX/glibc`. Then the **preload self-test** (DEV-1): one bionic program
    (`$PREFIX/bin/true`) started with the dual preload. Failure -> warning `this device's Android linker cannot load
@@ -675,7 +677,7 @@ fixed in 0.2.0 unless noted.
 | INS-2 | A stalled download could hang forever. | Stall limit. |
 | INS-3 | A dropped download was not resumed and fell back to the 3x larger file. | Resume loop, stable names, fallback only for a bad artefact. |
 | INS-4 | Killed installers left partial downloads and stage directories forever. | Clean-up at the next download and at uninstall. |
-| INS-5 | The dead-mirror fallback never ran (`apt-get update` exits 0); `pkg update` kept a mirror in the middle of a sync. | Output of apt and pkg checked; up to 3 new picks with `pkg --check-mirror update` (none when pkg may not choose); `termux-change-repo` hint. |
+| INS-5 | The dead-mirror fallback never ran (`apt-get update` exits 0); `pkg update` kept a mirror in the middle of a sync. | Output of apt and pkg checked; up to 3 new picks with `pkg --check-mirror update` (none when pkg may not choose another mirror); `termux-change-repo` hint. |
 | INS-6 | A bare install ignored the configured channel. | `autoUpdatesChannel`; settle step. |
 | INS-7 | Silent long waits on a hanging release request and a held apt lock. | "Checking ..." line, 30 s limit, lock message. |
 | INS-8 | `self-update` accepted an installer cut before its last line. | Last line must be `cct_run`; version check. |
