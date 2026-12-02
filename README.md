@@ -8,10 +8,12 @@ work as they do on a normal Linux machine.
 > supported by Anthropic. It does not redistribute Claude Code: the installer downloads the unmodified official
 > binary from Anthropic's release server (`downloads.claude.ai`) and checks its sha256 against the release manifest.
 >
-> So far it has been verified only in Termux Docker containers (x86_64 natively, arm64 under qemu emulation) and
-> against emulated Android restrictions (the app seccomp filter of Android 8 to 16, denied hard links, a masked
-> `/proc`). **It has not yet been tested on a physical Android device.** Reports from real phones (working or not)
-> are very welcome.
+> It is tested in Termux Docker containers (x86_64 natively, arm64 under qemu emulation) and against emulated
+> Android restrictions (the app seccomp filter of Android 8 to 16, denied hard links, a masked `/proc`). **From a
+> physical Android device there is one report so far:** an arm64 phone with Android 17, on which a basic interactive
+> session worked (see [Reports from real devices](#reports-from-real-devices)). Updates and the `claude-termux`
+> commands have not been reported from a real device yet. More reports from real phones (working or not) are very
+> welcome.
 
 ## Requirements
 
@@ -22,11 +24,12 @@ work as they do on a normal Linux machine.
   Chromebooks) is accepted by the installer but most likely blocked by Android's seccomp filter; the installer tests
   this and stops with an explanation if so.
 - **Android version:** Android 8 to 16 were checked against an emulation of their app seccomp rules (arm64 rules,
-  applied on x86_64). Android 7 was not checked. **Android 8 to 10:** there, every process Claude Code starts (shell
-  commands, hooks) depends on Claude Code's runtime recovering from a system call that Android blocks
-  (`pidfd_open`). That recovery has only been run under emulation, and other projects report failures on such
-  devices. The start-up check (see [Updates](#updates)) starts one child process, so a version that cannot do it is
-  not used.
+  applied on x86_64). Android 17 is known from one real phone (see
+  [Reports from real devices](#reports-from-real-devices)). Android 7 was not checked. **Android 8 to 10:** there,
+  every process Claude Code starts (shell commands, hooks) depends on Claude Code's runtime recovering from a system
+  call that Android blocks (`pidfd_open`). That recovery has only been run under emulation, and other projects
+  report failures on such devices. The start-up check (see [Updates](#updates)) starts one child process, so a
+  version that cannot do it is not used.
 - **About 1.2 GB of free space** in Termux's home storage (a fresh install refuses below about 1.1 GiB unless you
   pass `--force`). See [Disk usage](#disk-usage).
 - A network connection for the first install. Claude Code itself needs an Anthropic account as usual.
@@ -75,8 +78,8 @@ claude
 ```
 
 Log in as usual. When Claude Code wants to open a browser, the launcher points it at `termux-open-url`, which opens
-the page in your Android browser; you can also copy the printed URL by hand. (The login flow has not been tested on a
-device yet.)
+the page in your Android browser; you can also copy the printed URL by hand. (On the one phone reported so far a
+Claude account was logged in; whether the browser opened by itself there was not recorded.)
 
 **If the download is interrupted** (network loss, Ctrl-C, Termux closed, the phone killed the process), run the
 installer again: it continues where it stopped (`claude-termux: resuming at N MiB`). Within one run it already
@@ -309,11 +312,31 @@ Maintainers: see [docs/DESIGN.md](docs/DESIGN.md) for the details and the eviden
   do not exist on Android. Commands run through the Bash tool are not affected.
 - **Started without the Termux app** (sshd, Tasker, `RUN_COMMAND`): the launcher sets the environment itself, but
   this has not been tested.
-- **Physical devices:** see the status note at the top. Things that only a real phone can show (SELinux rules,
-  the real arm64 seccomp filter, vendor changes to the Android linker, 16 KB memory pages at run time) have not been
-  tested.
+- **Physical devices:** one report so far, see [Reports from real devices](#reports-from-real-devices). What only
+  a real phone can show (SELinux rules, the real arm64 seccomp filter, vendor changes to the Android linker, 16 KB
+  memory pages at run time) is therefore known for that one phone and Android version at most; other vendors and
+  Android versions are untested, and whether that phone uses 16 KB pages was not recorded.
 
 If something fails, run `claude-termux doctor` and see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+## Reports from real devices
+
+| Date | Device | Android | Termux | Claude Code | Result |
+|---|---|---|---|---|---|
+| 2026-12-02 | arm64 phone (model not recorded) | 17 | 0.118.3 | 2.1.334 | installed with this installer; a basic interactive session worked |
+
+What that session checked, run by Claude Code on the phone: shell commands (the Bash tool) and the file tools
+(Write, Edit, Read); search with ripgrep; `git`, `python3` and `curl` started from Claude Code; access to the API; a
+subagent in the background; a workflow with two agents in parallel; loading tools on demand; a claude.ai connector;
+web search; the session's temporary files under Termux's own `usr/tmp` (not `/tmp`) and its memory and history
+files under `~/.claude`.
+
+Not checked there: `claude update` and the background auto-update, the `claude-termux` commands (`doctor`,
+`repair`, pinning, `uninstall`), `claude --bg`, hooks, local MCP servers, git worktrees for agents, plan mode and
+long sessions.
+
+Reports from other phones are welcome, whether it works or not: the phone model, the Android version and the output
+of `claude-termux doctor` are the most useful parts.
 
 ## Disk usage
 

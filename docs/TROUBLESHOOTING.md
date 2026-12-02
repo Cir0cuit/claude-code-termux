@@ -12,9 +12,10 @@ process, the environment and free space, and prints a fix for `WARN` and `FAIL` 
 `claude-termux status` shows which Claude Code versions are on the device, which one is selected or pinned, and why
 a version failed the start-up check.
 
-Remember that this project has so far been tested in Termux containers and against emulated Android restrictions,
-not on a physical phone (see the [README](../README.md)). If you hit a problem that is not listed here, please
-report it together with the output of `claude-termux doctor`.
+Remember that this project is tested in Termux containers and against emulated Android restrictions; from a
+physical phone there is one report so far (see [Reports from real devices](../README.md#reports-from-real-devices)
+in the README). If you hit a problem that is not listed here, please report it together with the output of
+`claude-termux doctor`.
 
 ## Quick reference
 
@@ -380,7 +381,8 @@ which opens the page in your Android browser. If nothing opens:
 - copy the URL that Claude Code prints, open it in a browser yourself, and paste the code shown after login back
   into Claude Code.
 
-This flow has not been tested on a real device yet.
+On the one phone reported so far a Claude account was logged in; whether the browser opened by itself there was
+not recorded.
 
 ## Google Play build of Termux
 
