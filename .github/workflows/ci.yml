@@ -57,47 +57,8 @@ jobs:
       - name: install.sh parses
         run: bash -n install.sh
 
-  # The Docker suite without the tests tagged "network" (tests/run.sh --offline): every install comes from the
-  # suite's local release mirror, Claude's own updater is not asked to download anything. The release files the
-  # mirror serves are cached, keyed on the upstream version strings the suite will resolve.
-  integration-offline:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    needs: lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Upstream release versions (cache key)
-        id: upstream
-        run: |
-          base=https://downloads.claude.ai/claude-code-releases
-          latest=$(curl -fsSL --retry 3 --max-time 20 "$base/latest" || echo unknown)
-          stable=$(curl -fsSL --retry 3 --max-time 20 "$base/stable" || echo unknown)
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
-          echo "stable=$stable" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Claude Code release files
-        uses: actions/cache@v4
-        with:
-          path: tests/.cache/downloads
-          key: claude-releases-${{ steps.upstream.outputs.latest }}-${{ steps.upstream.outputs.stable }}
-          restore-keys: claude-releases-
-
-      - name: tests/run.sh --offline
-        run: bash tests/run.sh --offline
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-logs-offline
-          include-hidden-files: true
-          if-no-files-found: warn
-          path: |
-            tests/.out/
-            !tests/.out/latest
-
+  # The Docker suite (tests/run.sh) is not run automatically: it needs the Termux package mirrors and Anthropic's
+  # release server, and takes minutes. Run it by hand: "Run workflow" with the input "integration".
   integration:
     if: github.event_name == 'workflow_dispatch' && inputs.integration
     needs: lint

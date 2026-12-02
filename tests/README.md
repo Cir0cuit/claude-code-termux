@@ -6,7 +6,7 @@ run the real installer and the real Claude Code binary inside the official Termu
 
 ```sh
 tests/run.sh                    # all default tests (T01-T12, T14, T16-T19) on x86_64 (~6 min on a 4-core VM + one-time base build)
-tests/run.sh --offline          # the default set without the "network" tests (T02, T03): what CI runs on PRs
+tests/run.sh --offline          # the default set without the "network" tests (T02, T03)
 tests/run.sh T01 T05            # selected tests (also: t1, 5, T5)
 tests/run.sh T13                # aarch64 smoke under qemu (T01 + T02 on the arm64 image), slow
 tests/run.sh --arch aarch64     # the default set on the arm64 image (needs qemu binfmt on the host)
@@ -25,10 +25,10 @@ per test and lists all of them after the summary, so nothing is skipped silently
 (`*.log`, with stdout/stderr/rc), the e2e mock API transcripts, etc. `tests/.out/` and `tests/.cache/` are
 git-ignored.
 
-CI (`.github/workflows/ci.yml`): after lint, `tests/run.sh --offline` runs on every pull request and push to
-`main` (release files in `tests/.cache/downloads` are cached, keyed on the upstream `latest`/`stable` versions). A
-manual `workflow_dispatch` with the input `integration` runs `tests/run.sh` with the arguments in the input `tests`
-(empty = the default set; e.g. `T13`, `T15` or `--arch aarch64`). Logs are uploaded as an artifact (`tests/.out`).
+CI (`.github/workflows/ci.yml`): every push and pull request runs the lint job only (a pinned shellcheck,
+`tools/build.sh --check`, `bash -n install.sh`). This suite is not run automatically; a manual `workflow_dispatch`
+with the input `integration` runs `tests/run.sh` with the arguments in the input `tests` (empty = the default set;
+e.g. `--offline`, `T13`, `T15` or `--arch aarch64`) and uploads the logs as an artifact (`tests/.out`).
 
 Host requirements: bash, Docker, Python 3 (stdlib only: the mock Anthropic API and the release mirror run on the
 host), curl, sha256sum, flock, and a C compiler for the fake version binaries (`gcc` for x86_64,
