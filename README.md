@@ -321,9 +321,9 @@ If something fails, run `claude-termux doctor` and see [docs/TROUBLESHOOTING.md]
 
 ## Reports from real devices
 
-| Date | Device | Android | Termux | Claude Code | Result |
+| Reported | Device | Android | Termux | Claude Code | Result |
 |---|---|---|---|---|---|
-| 2026-12-02 | arm64 phone (model not recorded) | 17 | 0.118.3 | 2.1.334 | installed with this installer; a basic interactive session worked |
+| 2026-12-02 | arm64 phone (model not recorded) | 17 | 0.118.3 | 2.1.334 | installed with this installer, according to the reporter; a basic interactive session worked |
 
 What that session checked, run by Claude Code on the phone: shell commands (the Bash tool) and the file tools
 (Write, Edit, Read); search with ripgrep; `git`, `python3` and `curl` started from Claude Code; access to the API; a

@@ -15,10 +15,10 @@ Google Play build of Termux or 32-bit devices.
 
 ## Evidence base
 
-The facts below were established in two phases, neither on a physical device: a research phase before the
-implementation, and an adversarial review of the implementation (its findings are listed in
+The labelled facts in the tables below were established in two phases, neither on a physical device: a research
+phase before the implementation, and an adversarial review of the implementation (its findings are listed in
 [Review findings](#review-findings-referenced-in-the-code)). Experiments ran in Termux Docker containers
-(`termux/termux-docker`). Labels:
+(`termux/termux-docker`). A later report from a physical device is summarised after the labels. Labels:
 
 - **V**: verified hands-on in a Termux container on a real x86_64 Linux kernel.
 - **V-qemu**: verified in the aarch64 Termux container under qemu-user (real arm64 userland, but qemu loads the ELF
@@ -33,16 +33,20 @@ implementation, and an adversarial review of the implementation (its findings ar
 Research and review used Claude Code 2.1.330 (stable) and 2.1.333 (latest) on 2026-12-01. None of the labels
 above means a physical device.
 
-**One report from a physical device** (2026-12-02, after the review): an arm64 phone with Android 17 and Termux
-0.118.3, installed with `install.sh`, Claude Code 2.1.334. A basic interactive session worked: the TUI, the Bash
-tool (so Claude Code started child processes, among them `git`, `python3` and `curl`), the file tools, search,
-access to the API, a background subagent, two parallel agents, a claude.ai connector and web search; temporary files
-were under Termux's `usr/tmp`. So on that phone the official binary with the rewritten `PT_INTERP` is loaded by a
-real arm64 kernel and runs under the real SELinux policy, app seccomp filter and bionic linker of Android 17. The
-report does not say whether any system call was trapped there, what the preload self-test decided, whether the phone
-uses 16 KB pages, or how the login was done. Not exercised on the phone: `claude update`, background auto-update,
-the `claude-termux` commands, `claude --bg`, and the test suite's scenarios. See
-[Known gaps](#known-gaps) and the README's list of reports.
+**One report from a physical device** (reported 2026-12-02, after the review): an arm64 phone with Android 17 and
+Termux 0.118.3, Claude Code 2.1.334; according to the reporter an installation made with `install.sh`. A basic
+interactive session worked: the TUI, the Bash tool (so Claude Code started child processes, among them `git`,
+`python3` and `curl`), the file tools, search, access to the API, a background subagent, two parallel agents, a
+claude.ai connector and web search; temporary files were under Termux's `usr/tmp`. The report does not show which
+`claude` file ran (no `claude-termux status` or `doctor` output). That it was this project's installation is an
+inference, though a strong one: the reporter says so, Claude Code 2.1.334 exists only as a native binary that does
+not start on Android by itself, and the temporary files were where the launcher puts them. On that basis, the
+official binary with the rewritten `PT_INTERP` was loaded by a real arm64 kernel and ran under the real SELinux
+policy and app seccomp filter of Android 17, and the Termux programs that Claude Code started ran through the
+phone's bionic linker. The report does not say whether any system call was trapped there, what the preload
+self-test decided, whether the phone uses 16 KB pages, or how the login was done. Not exercised on the phone:
+`claude update`, background auto-update, the `claude-termux` commands, `claude --bg`, and the test suite's
+scenarios. See [Known gaps](#known-gaps) and the README's list of reports.
 
 ### Facts the design rests on
 
@@ -718,9 +722,9 @@ What the container tests cannot show:
 | `/bin/sh` | absent, or simulated `/bin -> /system/bin` | Android >= 9: `/bin -> /system/bin` (mksh), C5 |
 | `/etc/resolv.conf` | Docker's | absent; glibc ignores it anyway (uses `$PREFIX/glibc/etc/resolv.conf`) |
 | DNS servers | 8.8.8.8 reachable | static 8.8.8.8/8.8.4.4 in `$PREFIX/etc/resolv.conf`; networks blocking public DNS, private DNS, VPN split DNS and IPv6-only mobile networks may break Claude while Android apps work (inferred) |
-| SELinux | none | AOSP policy allows exec of app-data files and same-uid `/proc` reads for the F-Droid/GitHub build (K10); works on the one phone reported (Android 17); other vendors' policies (e.g. Samsung) unknown; dlopen of `$TMPDIR/.bun-*.node` not known to have been exercised |
-| seccomp | none, or the emulated arm64-equivalent list on x86_64 | the real arm64 filter ran on the one phone reported (Android 17; whether it trapped any call there is not known); Bun's arm64 SIGSYS handler is not known to have run on a real kernel; on Android 8-10 every spawn needs it (K2), gate step d decides per version |
-| ELF loading on arm64 | qemu-user's loader | PT_INTERP-at-EOF source-verified for kernels 3.18-6.12 (K9); executed on a real x86_64 kernel in the containers and on a real arm64 kernel on the one phone reported (kernel version not recorded) |
+| SELinux | none | AOSP policy allows exec of app-data files and same-uid `/proc` reads for the F-Droid/GitHub build (K10); inferred to work on the one phone reported (Android 17; see Evidence base); other vendors' policies (e.g. Samsung) unknown; dlopen of `$TMPDIR/.bun-*.node` not known to have been exercised |
+| seccomp | none, or the emulated arm64-equivalent list on x86_64 | the real arm64 filter was in force on the one phone reported (Android 17; whether it trapped any call there is not known); Bun's arm64 SIGSYS handler is not known to have run on a real kernel; on Android 8-10 every spawn needs it (K2), gate step d decides per version |
+| ELF loading on arm64 | qemu-user's loader | PT_INTERP-at-EOF source-verified for kernels 3.18-6.12 (K9); executed on a real x86_64 kernel in the containers and, by inference (see Evidence base), on a real arm64 kernel on the one phone reported (kernel version not recorded) |
 | bionic linker | Android 9 linker from the image | `$LIB` non-expansion source-verified for every AOSP release tag 8.0-17 (K8); vendor linkers unknown - the installer's preload self-test decides on the device and switches the preload off if needed |
 | exec routed through `linker64` | not testable | only the Google Play build (K13); refused by the installer |
 | 16 KB pages | 4 KB host pages; qemu-user has no page-size option | binary and Termux glibc are 64 KB aligned, loadable (K12); Bun/JavaScriptCore at run time on a 16 KB kernel unverified |
@@ -738,16 +742,20 @@ Open items:
    seccomp + Bun's handler (gate step d on Android 8-10), SELinux exec and `.node` dlopen, `/bin/sh`, `$LIB` in
    `LD_PRELOAD` (preload self-test), PT_INTERP rewrite, `TZ` from `getprop`, interactive TUI, auto-update,
    `claude --bg`, the phantom-process and low-memory killers during the gate and the download. So far there is one
-   report (Android 17, see [Evidence base](#evidence-base)): installation, the PT_INTERP rewrite, SELinux exec and
-   the interactive TUI with its tools work there; everything else in this list is still open, on every Android
-   version.
+   report (Android 17, see [Evidence base](#evidence-base)): the interactive TUI with its tools works there, and
+   with it, by inference, the installation, the PT_INTERP rewrite and SELinux exec; everything else in this list is
+   still open, on every Android version.
 2. x86_64 Android emulator: does Termux glibc start at all (the installer's loader test decides at run time).
 3. 16 KB-page kernels at run time, 3.18-4.9 kernels, vendor-modified linkers and sepolicy.
-4. Interactive TUI on a device. In containers the opt-in test T15 drives the TUI through a pty (start, background
-   auto-update, restart, old session keeps working); resize, `/doctor` and the dialog behaviour of U11 on Linux
-   were not compared.
-5. OAuth login: `BROWSER=termux-open-url` and the paste-code fallback are inferred from code, not run; the localhost
-   callback while Termux is in the background; clipboard (OSC 52).
+4. Interactive TUI on a device: a basic session worked on the one phone reported (Android 17, see
+   [Evidence base](#evidence-base)); the TUI's background auto-update, the restart onto a new version, resize,
+   `/doctor` and the dialog behaviour of U11 have not been seen on a device. In containers the opt-in test T15
+   drives the TUI through a pty (start, background auto-update, restart, old session keeps working); resize,
+   `/doctor` and the dialog behaviour of U11 on Linux were not compared.
+5. OAuth login: `BROWSER=termux-open-url` and the paste-code fallback are inferred from code; on the one phone
+   reported a Claude account was logged in, but how (the browser opened by itself, a pasted code, or credentials
+   from elsewhere) was not recorded. Still open: the localhost callback while Termux is in the background;
+   clipboard (OSC 52).
 6. MCP: stdio servers via `npx`/`uvx`/absolute paths, MCP OAuth callback, the browser-bridge socket (possibly in
    `/tmp`); statusLine commands; plugins.
 7. Which features reach the two unguarded `os.networkInterfaces()` call sites (F15), which throw when netlink is
