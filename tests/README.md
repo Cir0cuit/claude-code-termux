@@ -26,9 +26,8 @@ per test and lists all of them after the summary, so nothing is skipped silently
 git-ignored.
 
 CI (`.github/workflows/ci.yml`): every push and pull request runs the lint job only (a pinned shellcheck,
-`tools/build.sh --check`, `bash -n install.sh`). This suite is not run automatically; a manual `workflow_dispatch`
-with the input `integration` runs `tests/run.sh` with the arguments in the input `tests` (empty = the default set;
-e.g. `--offline`, `T13`, `T15` or `--arch aarch64`) and uploads the logs as an artifact (`tests/.out`).
+`tools/build.sh --check`, `bash -n install.sh`). This suite is not part of CI and has not been run on GitHub's
+runners: run it locally.
 
 Host requirements: bash, Docker, Python 3 (stdlib only: the mock Anthropic API and the release mirror run on the
 host), curl, sha256sum, flock, and a C compiler for the fake version binaries (`gcc` for x86_64,

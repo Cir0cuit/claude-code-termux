@@ -786,5 +786,5 @@ emulated Android 14 seccomp filter); `--arch aarch64` runs it on the arm64 image
 need `/proc/<pid>/exe` or ptrace are skipped visibly; T13 (aarch64 smoke) and T15 (interactive TUI auto-update,
 needs `pyte`) are opt-in. Tests tagged `network` (T02, T03, T13, T15) need the real release server, because
 Claude's own updater cannot be redirected. CI (`.github/workflows/ci.yml`) runs shellcheck, `tools/build.sh --check`
-and `bash -n install.sh` on every push and pull request; the container suite runs only on a manual
-`workflow_dispatch` with the input `integration` (the default set, or the tests given in the input `tests`).
+and `bash -n install.sh` on every push and pull request; the container suite is not part of CI and is run
+locally.

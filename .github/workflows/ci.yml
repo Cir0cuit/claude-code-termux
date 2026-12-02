@@ -1,18 +1,10 @@
 name: CI
 
+# Lint only. The Docker test suite (tests/run.sh, see tests/README.md) is run locally: it needs the Termux package
+# mirrors and Anthropic's release server, takes minutes, and has not been run on GitHub's runners.
 on:
   push:
   pull_request:
-  workflow_dispatch:
-    inputs:
-      integration:
-        description: Also run the Docker integration suite (tests/run.sh)
-        type: boolean
-        default: false
-      tests:
-        description: Arguments for tests/run.sh, e.g. test ids (empty = the default set; T13 / --arch aarch64 use qemu; T15 needs pyte)
-        type: string
-        default: ''
 
 permissions:
   contents: read
@@ -56,54 +48,3 @@ jobs:
 
       - name: install.sh parses
         run: bash -n install.sh
-
-  # The Docker suite (tests/run.sh) is not run automatically: it needs the Termux package mirrors and Anthropic's
-  # release server, and takes minutes. Run it by hand: "Run workflow" with the input "integration".
-  integration:
-    if: github.event_name == 'workflow_dispatch' && inputs.integration
-    needs: lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up QEMU (aarch64 tests)
-        if: contains(inputs.tests, '13') || contains(inputs.tests, 'aarch64')
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
-
-      - name: Cache Claude Code release files
-        uses: actions/cache@v4
-        with:
-          path: tests/.cache/downloads
-          key: claude-releases-${{ github.run_id }}
-          restore-keys: claude-releases-
-
-      - name: Python for the T15 driver
-        if: contains(inputs.tests, '15')
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Python module pyte (T15, interactive TUI)
-        if: contains(inputs.tests, '15')
-        run: python3 -m pip install pyte
-
-      - name: tests/run.sh
-        env:
-          TESTS: ${{ inputs.tests }}
-        run: |
-          # shellcheck disable=SC2086 # TESTS is a space-separated list of test ids (and options such as --arch aarch64)
-          bash tests/run.sh $TESTS
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-logs
-          include-hidden-files: true
-          if-no-files-found: warn
-          path: |
-            tests/.out/
-            !tests/.out/latest
