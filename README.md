@@ -16,10 +16,7 @@ work as they do on a normal Linux machine.
   includes phones with a 64-bit processor that run a 32-bit-only Android. x86_64 Android (some emulators,
   Chromebooks) is accepted by the installer but most likely blocked by Android's seccomp filter; the installer tests
   this and stops with an explanation if so.
-- **Android 8 or newer.** **Android 8 to 10:** there, every process Claude Code starts (shell commands, hooks)
-  depends on Claude Code's runtime recovering from a system call that Android blocks (`pidfd_open`); other projects
-  report failures on such devices. The start-up check (see [Updates](#updates)) starts one child process, so a
-  version that cannot do it is not used.
+- **Android 11 or newer.**
 - **About 1.2 GB of free space** in Termux's home storage (a fresh install refuses below about 1.1 GiB unless you
   pass `--force`). See [Disk usage](#disk-usage).
 - A network connection for the first install. Claude Code itself needs an Anthropic account as usual.
@@ -287,7 +284,6 @@ Maintainers: see [docs/DESIGN.md](docs/DESIGN.md) for the details and the eviden
 - **32-bit devices** and 32-bit-only Android on a 64-bit processor: not supported (Claude Code has no 32-bit build).
 - **x86_64 Android:** most likely blocked: Android's seccomp filter for x86_64 apps stops Termux's glibc before it
   starts. The installer tests this and stops with an explanation.
-- **Android 8 to 10:** see [Requirements](#requirements); other projects report failures there.
 - **Sandboxed Bash commands** (Claude Code's bubblewrap-based sandbox): not available on Android.
 - **Voice input:** does not work (it needs ALSA audio libraries, which Android does not provide).
 - **DNS:** Claude Code resolves host names through glibc, which reads the nameservers from

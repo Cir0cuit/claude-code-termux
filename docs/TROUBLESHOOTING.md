@@ -52,9 +52,7 @@ Status 159 is 128 + 31, the SIGSYS signal: Android's seccomp filter for apps blo
   this project; Claude Code cannot run natively on such a device.
 - **In the start-up check of a new version:** the version is marked as failed and you stay on the previous one, see
   [below](#a-new-version-failed-the-start-up-check). A reason that starts with `process spawn (Bun.spawnSync)`
-  means the version crashed while starting a child process; on Android 8 to 10 that is the system call
-  `pidfd_open`, which Android blocks there and from which Claude Code's runtime has to recover. Please report it
-  with your Android version.
+  means the version crashed while starting a child process. Please report it with your Android version.
 - **While Claude Code runs:** the launcher sets `BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2=1` (avoids the one system
   call that Android 11 to 14 block for Claude Code). It only sets it if it is unset: make sure your shell does not set
   it to something else. Claude Code 2.1.330 and newer handle the remaining blocked calls; older versions may not
