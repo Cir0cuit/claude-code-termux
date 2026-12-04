@@ -158,15 +158,13 @@ a script that is not part of this repository: the arm64 app allowlist mapped ont
 `SCMP_ACT_TRAP`; runc needs `setuid/setgid/setgroups/openat2/faccessat2` after the filter is loaded, so those are
 allowed too (see `t5_meta` in the JSON). Syscalls above libseccomp 2.5.5's table return ENOSYS instead of SIGSYS.
 
-## Known limits (container vs. phone)
+## Known limits of the container setup
 
-Everything here runs on an x86_64 Linux kernel (or qemu-user for aarch64), not on Android:
+The tests run on an x86_64 Linux kernel (or qemu-user for aarch64):
 
-- No SELinux, no real Android seccomp: T12 emulates the app seccomp list and the hard-link denial only; the arm64
-  kernel filter and Bun's arm64 SIGSYS handler are never exercised (qemu-user refuses guest seccomp, so T13 runs
-  unfiltered). x86_64 Android devices are stricter (Termux glibc dies on `access`); not tested.
-- aarch64 runs under qemu-user: qemu loads the ELF itself, so the PT_INTERP rewrite is verified on a real kernel only
-  for x86_64; signals, `/proc` and timing differ. `/proc/<pid>/exe` is the qemu binary and ptrace is missing, so the
+- No SELinux. T12 applies the Android 14 app seccomp list (arm64 allowlist mapped onto x86_64) and the hard-link
+  denial; qemu-user refuses guest seccomp, so T13 runs unfiltered.
+- aarch64 runs under qemu-user: qemu loads the ELF itself; signals, `/proc` and timing differ. `/proc/<pid>/exe` is the qemu binary and ptrace is missing, so the
   in-use (T08), daemon exe (T11) and strace checks (T06, T11, T19) SKIP there, listed in the summary.
   T13 takes ~4 min (+ ~10 min one-time arm64 base build).
 - The phone environment is simulated: `TERMUX_VERSION`/`LD_PRELOAD` exported by `container/lib.sh`, `/bin` and

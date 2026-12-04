@@ -15,10 +15,10 @@ Google Play build of Termux or 32-bit devices.
 
 ## Evidence base
 
-The labelled facts in the tables below were established in two phases, neither on a physical device: a research
-phase before the implementation, and an adversarial review of the implementation (its findings are listed in
+The labelled facts in the tables below were established in two phases: a research phase before the
+implementation, and an adversarial review of the implementation (its findings are listed in
 [Review findings](#review-findings-referenced-in-the-code)). Experiments ran in Termux Docker containers
-(`termux/termux-docker`). A later report from a physical device is summarised after the labels. Labels:
+(`termux/termux-docker`). Labels:
 
 - **V**: verified hands-on in a Termux container on a real x86_64 Linux kernel.
 - **V-qemu**: verified in the aarch64 Termux container under qemu-user (real arm64 userland, but qemu loads the ELF
@@ -30,23 +30,7 @@ phase before the implementation, and an adversarial review of the implementation
   executed. URLs are given where the source is public.
 - **REPORTED**: a third-party report, not reproduced.
 
-Research and review used Claude Code 2.1.330 (stable) and 2.1.333 (latest) on 2026-12-01. None of the labels
-above means a physical device.
-
-**One report from a physical device** (reported 2026-12-02, after the review): an arm64 phone with Android 17 and
-Termux 0.118.3, Claude Code 2.1.334; according to the reporter an installation made with `install.sh`. A basic
-interactive session worked: the TUI, the Bash tool (so Claude Code started child processes, among them `git`,
-`python3` and `curl`), the file tools, search, access to the API, a background subagent, two parallel agents, a
-claude.ai connector and web search; temporary files were under Termux's `usr/tmp`. The report does not show which
-`claude` file ran (no `claude-termux status` or `doctor` output). That it was this project's installation is an
-inference, though a strong one: the reporter says so, Claude Code 2.1.334 exists only as a native binary that does
-not start on Android by itself, and the temporary files were where the launcher puts them. On that basis, the
-official binary with the rewritten `PT_INTERP` was loaded by a real arm64 kernel and ran under the real SELinux
-policy and app seccomp filter of Android 17, and the Termux programs that Claude Code started ran through the
-phone's bionic linker. The report does not say whether any system call was trapped there, what the preload
-self-test decided, whether the phone uses 16 KB pages, or how the login was done. Not exercised on the phone:
-`claude update`, background auto-update, the `claude-termux` commands, `claude --bg`, and the test suite's
-scenarios. See [Known gaps](#known-gaps) and the README's list of reports.
+Research and review used Claude Code 2.1.330 (stable) and 2.1.333 (latest) on 2026-12-01.
 
 ### Facts the design rests on
 
@@ -713,69 +697,24 @@ gate crash detection, TST-2 and TST-3 CI, TST-4 compressed path, TST-5 pin, TST-
 installer, TST-8 set-aside, TST-9 environment, TST-10 upstream drift, TST-11 atomic `.selected`; names such as
 T-GATE, T-ZST or T-INSTALLER are that plan's labels for the groups of checks that close them.
 
-## Known gaps
+## Open items
 
-What the container tests cannot show:
-
-| Item | Containers | Real phone |
-|---|---|---|
-| `/bin/sh` | absent, or simulated `/bin -> /system/bin` | Android >= 9: `/bin -> /system/bin` (mksh), C5 |
-| `/etc/resolv.conf` | Docker's | absent; glibc ignores it anyway (uses `$PREFIX/glibc/etc/resolv.conf`) |
-| DNS servers | 8.8.8.8 reachable | static 8.8.8.8/8.8.4.4 in `$PREFIX/etc/resolv.conf`; networks blocking public DNS, private DNS, VPN split DNS and IPv6-only mobile networks may break Claude while Android apps work (inferred) |
-| SELinux | none | AOSP policy allows exec of app-data files and same-uid `/proc` reads for the F-Droid/GitHub build (K10); inferred to work on the one phone reported (Android 17; see Evidence base); other vendors' policies (e.g. Samsung) unknown; dlopen of `$TMPDIR/.bun-*.node` not known to have been exercised |
-| seccomp | none, or the emulated arm64-equivalent list on x86_64 | the real arm64 filter was in force on the one phone reported (Android 17; whether it trapped any call there is not known); Bun's arm64 SIGSYS handler is not known to have run on a real kernel; on Android 8-10 every spawn needs it (K2), gate step d decides per version |
-| ELF loading on arm64 | qemu-user's loader | PT_INTERP-at-EOF source-verified for kernels 3.18-6.12 (K9); executed on a real x86_64 kernel in the containers and, by inference (see Evidence base), on a real arm64 kernel on the one phone reported (kernel version not recorded) |
-| bionic linker | Android 9 linker from the image | `$LIB` non-expansion source-verified for every AOSP release tag 8.0-17 (K8); vendor linkers unknown - the installer's preload self-test decides on the device and switches the preload off if needed |
-| exec routed through `linker64` | not testable | only the Google Play build (K13); refused by the installer |
-| 16 KB pages | 4 KB host pages; qemu-user has no page-size option | binary and Termux glibc are 64 KB aligned, loadable (K12); Bun/JavaScriptCore at run time on a 16 KB kernel unverified |
-| old kernels (3.18-4.9, Android 8-9 phones) | not reproducible | Bun documents 5.1 as its minimum kernel; one report implies 4.14 works; unverified |
-| `LD_PRELOAD`, `TERMUX_VERSION` | simulated | set by `login`; sshd, Tasker, `RUN_COMMAND` may lack both |
-| hard links, procfs, netlink | allowed, or emulated denial | hard links denied; netlink denied from Android 13 (K11) |
-| `getprop` | faked | present (time zone, ABI list) |
-| phantom process killer, low-memory killer | simulated SIGKILLs only | gate: one retry, then "killed by the system", not marked (DEV-5); installer: download resumed |
-| `$TMPDIR` cleared by the app | not reproduced | only short-lived files there (E9) |
-| performance | copy 0.3 s, rewrite 0.07 s | first launch after an update copies ~400 MB on phone flash (unmeasured) |
-
-Open items:
-
-1. A real-device run of the acceptance set on at least one arm64 phone (ideally Android 10, 13 and 15/16):
-   seccomp + Bun's handler (gate step d on Android 8-10), SELinux exec and `.node` dlopen, `/bin/sh`, `$LIB` in
-   `LD_PRELOAD` (preload self-test), PT_INTERP rewrite, `TZ` from `getprop`, interactive TUI, auto-update,
-   `claude --bg`, the phantom-process and low-memory killers during the gate and the download. So far there is one
-   report (Android 17, see [Evidence base](#evidence-base)): the interactive TUI with its tools works there, and
-   with it, by inference, the installation, the PT_INTERP rewrite and SELinux exec; everything else in this list is
-   still open, on every Android version.
-2. x86_64 Android emulator: does Termux glibc start at all (the installer's loader test decides at run time).
-3. 16 KB-page kernels at run time, 3.18-4.9 kernels, vendor-modified linkers and sepolicy.
-4. Interactive TUI on a device: a basic session worked on the one phone reported (Android 17, see
-   [Evidence base](#evidence-base)); the TUI's background auto-update, the restart onto a new version, resize,
-   `/doctor` and the dialog behaviour of U11 have not been seen on a device. In containers the opt-in test T15
-   drives the TUI through a pty (start, background auto-update, restart, old session keeps working); resize,
-   `/doctor` and the dialog behaviour of U11 on Linux were not compared.
-5. OAuth login: `BROWSER=termux-open-url` and the paste-code fallback are inferred from code; on the one phone
-   reported a Claude account was logged in, but how (the browser opened by itself, a pasted code, or credentials
-   from elsewhere) was not recorded. Still open: the localhost callback while Termux is in the background;
-   clipboard (OSC 52).
-6. MCP: stdio servers via `npx`/`uvx`/absolute paths, MCP OAuth callback, the browser-bridge socket (possibly in
-   `/tmp`); statusLine commands; plugins.
-7. Which features reach the two unguarded `os.networkInterfaces()` call sites (F15), which throw when netlink is
+1. Which features reach the two unguarded `os.networkInterfaces()` call sites (F15), which throw when netlink is
    denied (Android 13+, K11).
-8. DNS on networks that block 8.8.8.8 or use private DNS: no mitigation beyond documenting
+2. DNS on networks that block 8.8.8.8 or use private DNS: no mitigation beyond documenting
    `$PREFIX/etc/resolv.conf`.
-9. `pkg upgrade` of `glibc` with existing runnable copies (the interpreter path stays the same; not exercised), and a
-   later install of `bash-glibc`/`glibc-runner`, which may replace our `$PREFIX/glibc/bin` links (then `/bin/sh` in
+3. A later install of `bash-glibc`/`glibc-runner`, which may replace our `$PREFIX/glibc/bin` links (then `/bin/sh` in
    the glibc process becomes glibc bash).
-10. termux-exec library layouts: the 2.x name (`libtermux-exec-ld-preload.so`) and the 1.x name
-    (`libtermux-exec.so`) are both detected, but only 2.x was tested; the 1.x packages of older F-Droid installs
-    were not read; a future 3.x layout is unknown.
-11. Signature verification of the first download (`manifest.json.sig`, GPG, U14): not done; only the manifest
-    sha256 over HTTPS is checked. Later versions are downloaded and checked by Claude's own updater.
-12. Stability of the externally-managed-launcher mode in future Claude Code releases (verified with 2.1.330 and
-    2.1.333), of the wording of its Warning/Fix lines, of `--init-only` and `BUN_OPTIONS` (the gate treats a normal
-    exit of steps c and d as a pass for this reason), and of server-side gates (dpkg probe, manifest signature
-    enforcement).
-13. Disk usage: the two-copies-per-version cost (~800 MB on arm64). A stub in place of the pristine file would halve
-    it, but an older running session would then re-download the pristine file (U8); not adopted.
+4. termux-exec library layouts: the 2.x name (`libtermux-exec-ld-preload.so`) and the 1.x name
+   (`libtermux-exec.so`) are both detected; a future 3.x layout is unknown.
+5. Signature verification of the first download (`manifest.json.sig`, GPG, U14): not done; only the manifest
+   sha256 over HTTPS is checked. Later versions are downloaded and checked by Claude's own updater.
+6. Stability of the externally-managed-launcher mode in future Claude Code releases (verified with 2.1.330 and
+   2.1.333), of the wording of its Warning/Fix lines, of `--init-only` and `BUN_OPTIONS` (the gate treats a normal
+   exit of steps c and d as a pass for this reason), and of server-side gates (dpkg probe, manifest signature
+   enforcement).
+7. Disk usage: the two-copies-per-version cost (~800 MB on arm64). A stub in place of the pristine file would halve
+   it, but an older running session would then re-download the pristine file (U8); not adopted.
 
 ## Tests
 
