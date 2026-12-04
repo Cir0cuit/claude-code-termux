@@ -3252,7 +3252,7 @@ Usage: install.sh [stable|latest|VERSION] [options]
   stable | latest | X.Y.Z   release channel or exact Claude Code version (default: the channel in
                             Claude's settings, autoUpdatesChannel; else latest)
   --no-deps                 do not install Termux packages (glibc and termux-exec-glibc must be present)
-  --wrapper-only            install or upgrade only the launcher files; do not download Claude Code
+  --wrapper-only            install or upgrade this project's files and packages; do not download Claude Code
   --force                   download again even if that version is present; ignore low-storage refusals
   --uninstall [--purge]     remove claude-code-termux (--purge: also Claude Code's downloaded versions)
   --version                 print the version of this installer

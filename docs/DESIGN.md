@@ -11,7 +11,7 @@ so that it behaves as on a normal Linux machine, **including Claude's own update
 auto-update, release channels, `claude install <version>`).
 
 Non-goals: our own update transport, redistributing Claude Code, patching Claude Code's JavaScript, supporting the
-Google Play build of Termux or 32-bit devices.
+Google Play build of Termux, 32-bit devices or Android versions below 11.
 
 ## Evidence base
 
@@ -102,7 +102,7 @@ Android restrictions:
 | K12 | 16 KB memory pages: the official arm64 binaries (2.1.330, 2.1.333) and the arm64 Termux glibc 2.44 objects that were checked (`ld-linux-aarch64.so.1`, `libc.so.6`, `libm`, `libdl`, `libpthread`, `librt`, `libresolv`, `libnss_*`, the glibc `libtermux-exec.so`) have `PT_LOAD` alignment 64 KB (bionic bash, dash and termux-exec: 16 KB), so they are loadable on 4 KB and 16 KB kernels; the bytes `set-interp` appends lie after the last `PT_LOAD`. JavaScriptCore's arm64 Linux page-size limit is 16 KB (https://bugs.webkit.org/show_bug.cgi?id=236564). Bun at run time on a 16 KB Android kernel was not run. | V (readelf), V-src |
 | K13 | A reported Android 16 device on which glibc programs could not run because exec was routed through `linker64` (https://github.com/gtbuchanan/claude-code-termux/issues/20) was a Google Play build (`TERMUX_VERSION=googleplay...`, termux-exec 1.9 from the Play repository). termux-exec 2.x routes exec through the linker only outside the `untrusted_app_25/27` domains, i.e. not on F-Droid/GitHub builds (`TermuxExecLDPreload.c`, https://github.com/termux/termux-exec-package). | V-src |
 | K14 | Android's `persist.sys.timezone` can hold a Java-style `GMT+03:00`, meaning UTC+3; bionic flips the sign when it reads the property (`libc/tzcode/bionic.cpp`, https://android.googlesource.com/platform/bionic/+/refs/tags/android-10.0.0_r1/libc/tzcode/bionic.cpp), but in `$TZ` the same text means three hours west. `Etc/GMT-3` means UTC+3 to both bionic and ICU. | V-src, V |
-| K15 | Android 8-10 and 32-bit-only Android: third-party projects report that newer Claude Code builds die on `pidfd_open` on Android 8-10, and list phones with a 64-bit CPU and a 32-bit-only Android on which no arm64 app can be installed (https://cdn.jsdelivr.net/gh/ferrumclaudepilgrim/claude-code-android@main/docs/troubleshooting.md). | REPORTED |
+| K15 | Android 8-10 and 32-bit-only Android: a third-party project reports that its Android 8-10 phones cannot launch current native builds (one died on `statx` on Android 10, a newer build on `pidfd_open`), and lists phones with a 64-bit CPU and a 32-bit-only Android on which no arm64 app can be installed (https://cdn.jsdelivr.net/gh/ferrumclaudepilgrim/claude-code-android@main/docs/troubleshooting.md). | REPORTED |
 
 Termux environment:
 
@@ -201,6 +201,9 @@ src/libexec/common.sh      shared helpers (runtime glue, preload test, stubs, pa
 src/bin/claude-termux      management command
 tools/build.sh             assembles install.sh; --check fails if install.sh is stale (CI)
 tests/                     Docker-based test suite (tests/README.md)
+docs/                      DESIGN.md, TROUBLESHOOTING.md
+.github/workflows/ci.yml   lint job: shellcheck, tools/build.sh --check, bash -n install.sh
+README.md, LICENSE
 ```
 
 `install.sh` embeds the payload files as quoted heredocs (plain text, auditable). `tools/build.sh` picks a heredoc
@@ -250,6 +253,12 @@ $TMPDIR/claude-code-termux.log              output of apt and `claude install` (
 ~/.claude/downloads/cct-<ver>-<platform>.zst.part   installer download in progress (compressed); kept for resume
 ~/.claude/downloads/cct-<ver>-<platform>.bin.part   uncompressed download, or the decompressed file before the move
 ~/.claude/downloads/cct.lock/pid                    installer download lock: line 1 pid, line 2 its start time
+~/.claude/downloads/cct.lock.stale.<pid>            installer download lock while being stolen
+$VERS/<ver>.tmp.<pid>.cct                           installer download being moved into place
+$RT/.gate.tmp.<pid>                                 start-up check directory when $TMPDIR cannot be used
+$TMPDIR/claude-code-termux-installer.XXXXXX         download of `claude-termux self-update`
+$PREFIX/libexec/claude-code-termux/.config.tmp.<pid>  config being written
+<file>.pre-claude-code-termux                       a foreign file the installer moved aside
 ```
 
 `config` is a sourceable file of single-quoted assignments written by the installer and by `claude-termux repair`:
@@ -270,8 +279,8 @@ exec "<PREFIX>/libexec/claude-code-termux/launcher" "$@"
 The marker line identifies our stubs; a regular file without it is never overwritten. The stub moves `BASH_ENV`
 aside because the launcher is a non-interactive bash, which would source that file and could print in front of
 Claude's own output; the launcher restores it right before it execs Claude (LAU-3). The installer rewrites both
-stubs when their text differs (e.g. the 3-line stub of 0.1.0); adopt's heal step and `claude-termux repair` do the
-same for `~/.local/bin/claude`. The launcher itself only checks cheaply that `~/.local/bin/claude` is a regular
+stubs on every run (e.g. replacing the 3-line stub of 0.1.0); adopt's heal step and `claude-termux repair` rewrite
+`~/.local/bin/claude` when its text differs. The launcher itself only checks cheaply that `~/.local/bin/claude` is a regular
 executable file.
 
 Why this layout (DC2-DC5): the runnable ELF must live where no dpkg package owns it (U5, E7), inside
@@ -289,6 +298,10 @@ off the glob/match options an exported `BASHOPTS` may have set (and switches the
 
 ```
 . config                               (only if readable: a failing `.` ends a POSIX-mode shell)
+CCT_PREFIX or CCT_LDSO empty: "claude: claude-code-termux is damaged ($LIBEXEC/config is missing) - re-run its
+  installer", exit 127
+HOME unset: "claude: HOME is not set", exit 127
+$CCT_LDSO not executable: "claude: Termux glibc is missing - run: claude-termux repair", exit 127
 VERS=${XDG_DATA_HOME:-$HOME/.local/share}/claude/versions ; RT=$VERS/termux
 sel = first line of $RT/.selected
 slow = 0
@@ -298,7 +311,7 @@ else for each candidate-named regular, non-empty, executable, non-symlink $VERS/
        if newer than $RT/.selected:
          if $RT/<v>.bad exists and the file is not newer than it: continue   # known bad, unchanged
          slow = 1; break
-     if more than one runnable copy (version name, regular, executable) exists in $RT: slow = 1   # to prune
+     if more than one runnable copy (version name, regular, not a symlink, executable) exists in $RT: slow = 1   # to prune
      if $RT/.pinned exists but does not hold a version: slow = 1          # adopt repairs it (NEW-4)
 if slow:
   sel = $(adopt --launch)
@@ -308,9 +321,8 @@ if slow:
     claude-termux doctor", exit 127
 if $1 is update or install and .pinned holds a version: print the pin note to stderr
 self-heal (cheap stats; repairs via adopt --heal):
-  - $CCT_LDSO executable, else fatal "Termux glibc is missing - run: claude-termux repair"
-  - preload link targets, $PREFIX/glibc/etc/resolv.conf, $PREFIX/glibc/bin/{sh,env} exist, ~/.local/bin/claude
-    is a regular executable file - else adopt --heal; if the preload is still invalid: unset LD_PRELOAD and warn
+  - preload link targets, $PREFIX/glibc/bin/{sh,env} exist, $PREFIX/glibc/etc/resolv.conf exists or is a
+    symlink, ~/.local/bin/claude is a regular executable file - else adopt --heal; if the preload is still invalid: unset LD_PRELOAD and warn
     (DC8, G9)
 environment (only if unset, except LD_PRELOAD and PATH):
   PREFIX, TERMUX_VERSION (F9), TMPDIR=$PREFIX/tmp, USER (F12),
@@ -382,8 +394,8 @@ that it is ELF64 little-endian with the right `e_machine` (183 aarch64, 62 x86_6
 **Gate** (skipped with `CLAUDE_TERMUX_SKIP_GATE=1`). First the glibc loader test (a failure there is reported as a
 runtime problem, never as a bad version). Then a private directory `$TMPDIR/claude-gate.<pid>.XXXXXX` with a `home`
 subdirectory (mode 700) that is both `HOME` and the **cwd of every step**: the steps never run in the user's
-directory, so a project's `.claude/settings.json` hooks cannot run (F17, SEC-1). If no such directory can be
-created, the check is skipped with a warning. Environment (`env -i`): `PATH`, `PREFIX`, `TMPDIR`, `TERMUX_VERSION`,
+directory, so a project's `.claude/settings.json` hooks cannot run (F17, SEC-1). If it cannot be created in
+`$TMPDIR`, `$RT/.gate.tmp.<pid>` is used instead; if that fails too, the check is skipped with a warning. Environment (`env -i`): `PATH`, `PREFIX`, `TMPDIR`, `TERMUX_VERSION`,
 `LANG`, `TERM=dumb`, the epoll flag, `HOME` and `CLAUDE_CONFIG_DIR` in the private directory, `DISABLE_AUTOUPDATER=1`,
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`,
 `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE` if set, and the dual preload only when it is usable: links valid, not switched
@@ -398,8 +410,8 @@ under `timeout -s KILL T`, T = 120 s (`CLAUDE_TERMUX_GATE_TIMEOUT`).
 - c. `<tmp> --init-only` (starts the event loop and the runtime; exits 0 in ~0.3 s for 2.1.333, offline too): a
   crash-like result fails; a normal non-zero exit does not (the flag may disappear upstream).
 - d. `<tmp> --version` with `BUN_OPTIONS=--preload ./spawn.js` (F7; relative path, the cwd is the private home),
-  where `spawn.js` makes Bun start `$PREFIX/bin/true` once (`Bun.spawnSync`): the one step that exercises Bun's
-  recovery from the trapped `pidfd_open` on Android 8-10 (K2, DC16, DEV-2). Only a crash fails, reason
+  where `spawn.js` makes Bun start `$PREFIX/bin/true` once (`Bun.spawnSync`): the one step that makes Claude Code
+  start a child process (DC16, DEV-2). Only a crash fails, reason
   `process spawn (Bun.spawnSync)`; any normal exit passes, because the `BUN_OPTIONS` mechanism may disappear
   upstream.
 
@@ -427,8 +439,8 @@ so a step that outlives a killed adopt cannot keep the launcher waiting (LAU-1).
 **FAIL:** delete the temp file, write `$RT/c.bad` (reason, status, date, wrapper version) with the mtime of the
 copy that was tested (= of the pristine file it was read from, LAU-5: a pristine file replaced during the check
 is newer than the marker and gets its own check), and always print
-`claude: Claude Code c failed the Termux start-up check (<reason>); staying on <current>. Details: claude-termux status`.
-When no candidate is left and nothing is runnable, exit 1 with a diagnostic (159: seccomp / unsupported device;
+`claude: Claude Code c failed the Termux start-up check (<reason>); staying on <current>. Details: claude-termux status`
+(without `; staying on <current>` when no version is selected). When no candidate is left and nothing is runnable, exit 1 with a diagnostic (159: seccomp / unsupported device;
 126/127: exec restrictions such as the Play build). The marker's mtime keeps the launcher on the fast path until the
 pristine file changes.
 
@@ -636,7 +648,7 @@ Claude's `<cache>/claude/staging` and `<state>/claude/locks` (then `rmdir` of th
 | **Re-arming bionic termux-exec via `CLAUDE_CODE_SHELL_PREFIX`** (+ `USE_BUILTIN_RIPGREP=0`) | In the default mode every `grep` and `find` the model runs dies with `libc.so: invalid ELF header`, rc 127, because the shell functions re-exec the glibc binary under the bionic preload. | C1, F4 (V) |
 | **Disabling Claude's updater** (`DISABLE_AUTOUPDATER=1` + our own updater, as other projects do) | Does not meet the goal: Claude's update UI, channels and minimum-version handling are bypassed. Unnecessary: Claude's updater works end to end with an externally managed launcher on both architectures. The useful part of that approach, a start-up gate with rollback, is kept. | U6, C21 (V, V-qemu) |
 | **Keeping the official symlink at `~/.local/bin/claude`, launcher only in `$PREFIX/bin`** | After every update the symlink points at an unrunnable pristine binary until our launcher has run once; Claude's own spawns of `~/.local/bin/claude` (daemon, `--bg`, relaunch) fail in that window. | U4, F6 (V) |
-| **musl loader as an alternative runtime** (official musl build + a patched "musl-termux" loader) | It works (the default-arguments scenario passes on a pristine image without glibc) and is simpler at run time, but we would own and distribute a patched libc binary (supply chain, per-arch CI artefacts) or require clang (~600 MB) on the device; on Android <= 12 musl itself issues trapped syscalls (K7); on phones `/bin/sh` would be Android's mksh unless the patch changes; `claude install` from a musl build fetches the musl artefact, which needs the same re-patch; musl builds are Anthropic's secondary Linux target. The launcher is kept libc-agnostic enough that this could be added later. | K7 (V-emu), V |
+| **musl loader as an alternative runtime** (official musl build + a patched "musl-termux" loader) | It works (the default-arguments scenario passes on a pristine image without glibc) and is simpler at run time, but we would own and distribute a patched libc binary (supply chain, per-arch CI artefacts) or require clang (~600 MB) on the device; under the Android 8 policy musl itself issues trapped syscalls (K7); on phones `/bin/sh` would be Android's mksh unless the patch changes; `claude install` from a musl build fetches the musl artefact, which needs the same re-patch; musl builds are Anthropic's secondary Linux target. The launcher is kept libc-agnostic enough that this could be added later. | K7 (V-emu), V |
 | **Shipping Claude Code in a `.deb`** | Redistribution; also dpkg would then own the binary path (U5). | DC15, U5, E7 |
 | **`LD_LIBRARY_PATH=$PREFIX/glibc/lib` or `GLIBC_LD_PRELOAD` ordering tricks** | `LD_LIBRARY_PATH` kills bionic programs; the ordering trick breaks after dash. | G8 (V) |
 | **A DNS shim / resolv redirect** (other projects) | Not needed for 2.1.333: everything except a Datadog probe uses `dns.lookup`, which goes through glibc and `$PREFIX/glibc/etc/resolv.conf`. | F16, C6 (V, V-src) |
@@ -652,7 +664,7 @@ fixed in 0.2.0 unless noted.
 | Id | Finding | Resolution |
 |---|---|---|
 | DEV-1 | An unloadable bionic half of the dual preload showed as `preload: ok`, and the gate blamed the Claude version. | Preload self-test, `CCT_PRELOAD_MODE`, gate without preload, doctor FAIL. |
-| DEV-2 | The gate never made Bun spawn a child; on Android 8-10 every spawn needs Bun's SIGSYS recovery. | Gate step d and the doctor check. |
+| DEV-2 | The gate never made Bun spawn a child. | Gate step d and the doctor check. |
 | DEV-3 | `TZ=GMT+03:00` from the property means the opposite offset in `$TZ`. | Mapped to `Etc/GMT-3` (K14). |
 | DEV-4 | 32-bit-only Android on a 64-bit CPU got the advice to install the 64-bit app. | Detected via `ro.product.cpu.abilist64`. |
 | DEV-5 | Two SIGKILLs during the gate (low memory, phantom killer) marked a good version bad. | "Killed by the system": not marked. |
@@ -687,7 +699,7 @@ fixed in 0.2.0 unless noted.
 | NEW-4 | A damaged pin marker silently ended the pin. | Fail closed, marker rewritten, warning. |
 | NEW-5 | While pinned, re-downloading the pinned version deleted the waiting one. | Prune measures against the runnable copy. |
 | NEW-6 | Uninstall left temp directories of killed runs. | Removed with content checks. |
-| TST-* | Test gaps (gate crash detection, compressed path, pin, checksum, damaged installer, set-aside, environment, upstream drift, atomic `.selected`, CI). | Tests added; see tests/README.md. |
+| TST-* | Test gaps (gate crash detection, compressed path, pin, checksum, damaged installer, set-aside, environment, upstream drift, atomic `.selected`, CI). | Tests added (see tests/README.md); TST-2/TST-3 (CI): CI runs only the lint job, the container suite runs locally. |
 
 Comments in `tests/` also cite the work items of the 0.2.0 fix plan ("FIXES A<n>"), which grouped these findings:
 A1 = SEC-1; A2 = INS-1; A3 = LAU-1; A4 = LAU-2 and DEV-5; A5 = DEV-1; A6 = DEV-2; A7 = the pin (UPD-1, UPD-2, and

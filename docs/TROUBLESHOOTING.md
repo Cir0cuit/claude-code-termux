@@ -34,13 +34,13 @@ If you hit a problem that is not listed here, please report it together with the
 | Installer: `another claude-code-termux installer is running` / `another pkg/apt process is running` | a second installer, or `pkg`/`apt` in another session | [details](#another-installer-or-pkg-is-running) |
 | Installer: `Mirror sync in progress?`, `Unable to locate package glibc-repo`, `asking pkg to pick a mirror again` | the package mirror is being synchronised or broken | [details](#a-package-mirror-is-synchronising-or-broken) |
 | Installer refuses because of free space; `claude` cannot prepare a new version | not enough storage | [details](#low-disk-space) |
-| Shell commands, hooks or MCP servers die with signal 9; `[Process completed (signal 9)]` | Android's phantom process killer | [details](#processes-killed-with-signal-9-phantom-process-killer) |
+| Shell commands, hooks or MCP servers die with signal 9; `[Process completed (signal 9) - press Enter]` | Android's phantom process killer | [details](#processes-killed-with-signal-9-phantom-process-killer) |
 | `claude: note: the selected version was dated in the future (device clock was wrong); corrected` | the clock was wrong when a version was installed | [details](#messages-about-the-clock-and-the-pin-marker) |
 | Login does not open a browser | `termux-open-url` missing or not working | [details](#login-and-the-browser) |
 | Installer says this is the Google Play build | the Play build has no glibc packages and cannot run the binary | [details](#google-play-build-of-termux) |
 | `claude doctor` / `claude update`: launcher "was not created by the native installer" | expected with this project | [details](#the-launcher-note-in-claude-doctor-and-claude-update) |
 | `claude doctor` reports an npm installation | leftover `npm install -g @anthropic-ai/claude-code` | [details](#npm-leftover-warning) |
-| `Claude is managed by a package manager` | Claude was started through the glibc loader instead of the launcher | [details](#claude-is-managed-by-a-package-manager) |
+| `claude update` refuses because Claude thinks a package manager installed it | Claude was started through the glibc loader instead of the launcher | [details](#claude-update-refuses-package-manager) |
 | Installer refuses: architecture `arm` or `i686` | 32-bit Termux, or a 32-bit-only Android | [details](#32-bit-termux) |
 
 ## Exit status 159 or `Bad system call`
@@ -55,8 +55,8 @@ Status 159 is 128 + 31, the SIGSYS signal: Android's seccomp filter for apps blo
   means the version crashed while starting a child process. Please report it with your Android version.
 - **While Claude Code runs:** the launcher sets `BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2=1` (avoids the one system
   call that Android 11 to 14 block for Claude Code). It only sets it if it is unset: make sure your shell does not set
-  it to something else. Claude Code 2.1.330 and newer handle the remaining blocked calls; older versions may not
-  (the installer warns about them). Run `claude-termux doctor` (its line `Claude Code can start child processes`
+  it to something else: then Android 11 to 14 block that call; Claude Code 2.1.330 and newer recover from it, older
+  versions crash (the installer warns about them). Run `claude-termux doctor` (its line `Claude Code can start child processes`
   tests one child process) and report the case with your Android version.
 
 ## `cannot execute: required file not found`
@@ -86,7 +86,7 @@ The launcher avoids this by setting `LD_PRELOAD` to a path that works for both C
 
 - the runnable copy in `~/.local/share/claude/versions/termux/` was started directly instead of through `claude`;
 - something set `LD_PRELOAD` again inside Claude Code's process tree, for example `export LD_PRELOAD=...` in a
-  shell startup file that the Bash tool reads (`~/.bash_profile`, `~/.profile`): remove that line;
+  `~/.bashrc` (or `~/.zshrc`), which Claude Code sources for its Bash tool: remove that line;
 - `CLAUDE_TERMUX_PRELOAD=off` is set, or the preload is switched off on this device (see
   [below](#the-android-linker-cannot-load-the-dual-preload)), and a child process brought the Android library back.
 
@@ -111,7 +111,7 @@ If the warning stays, check that the `termux-exec` and `termux-exec-glibc` packa
 
 The launcher puts one path into `LD_PRELOAD` that works for both C libraries: it contains a directory literally
 named `$LIB`, which Android's linker takes literally and glibc expands (see the README, "How it works"). Android's
-own linker does this in every release from 8.0 to 17 (checked in the Android source); a phone maker's modified
+own linker does this in every release from 11 to 17 (checked in the Android source); a phone maker's modified
 linker could behave differently. The installer and `claude-termux repair` therefore start one Termux program with
 this setting. If that fails they print
 
@@ -159,7 +159,8 @@ Before switching to a version that Claude's updater installed, the launcher runs
 environment and a private temporary directory: `--version` (must print the version), the built-in search tool
 (`exec -a rg`), a short start-up (`--init-only`) and a start of one child process (`process spawn
 (Bun.spawnSync)`). Each step has a time limit of 120 seconds. If `--version` does not exit 0 with the version, or a
-step crashes (a signal, or an exit status of 126 or more) or hits its time limit, the version is marked as failed
+step crashes (a signal, an exit status of 126 or more, or crash output such as `Bun has crashed`, `panic(` or
+`Segmentation fault`) or hits its time limit, the version is marked as failed
 and you keep using the previous one; a normal non-zero exit of the last three steps is not a failure. Nothing else
 is needed: the next update from Claude (or a fixed release) is tested again automatically, and the launcher does
 not test the failed file again on every start.
@@ -264,7 +265,7 @@ installer was killed while its download was still running, the next run first st
   compressed file was damaged; the installer takes the uncompressed one (about three times larger). The same with
   `warning: the compressed download is not available (curl N)` when the server refuses the compressed file.
 - `the download failed (curl N).`: the server refused the uncompressed file with an HTTP error; the partial file is
-  deleted. Check the version number and the network, then run the installer again.
+  deleted. Check the network connection, then run the installer again.
 - `cannot reach the Claude Code download service`: no connection to `downloads.claude.ai`. The installer first
   prints `Checking the Claude Code release (...)...`; each of these small requests gives up after 30 seconds and is
   tried up to four times.
@@ -344,15 +345,18 @@ again, or delete it.
 
 ## Processes killed with signal 9 (phantom process killer)
 
-Android 12 and newer limit the number of background child processes of apps and kill the rest with signal 9. Termux
+Android 12 and newer kill child processes of apps with signal 9 when more than 32 run across all apps together, or
+when one uses too much CPU. Termux
 shows `[Process completed (signal 9) - press Enter]`, or shell commands, hooks and MCP servers that Claude Code
 starts die without a message. This affects all of Termux, not only Claude Code; `claude-termux doctor` prints a note
 on Android 12+. The same killer can end the start-up check of a new version (see
 [above](#the-start-up-check-was-killed-interrupted-or-could-not-run)) or an installer download (run the installer
 again to resume it).
 
-The Termux wiki page on the phantom process killer explains how to turn it off. On recent Android versions the
-developer options have a setting "Disable child process restrictions"; on others it needs `adb` from a computer.
+The Termux wiki page on the phantom process killer explains how to turn it off. On Android 14 and newer the
+developer options have "Disable child process restrictions". On 12L and 13 it takes an `adb` command; on Android 12
+only the 32-process limit can be raised, and only with `adb`. `adb` can run on the phone itself through Wireless
+debugging.
 
 ## Messages about the clock and the pin marker
 
@@ -373,6 +377,7 @@ developer options have a setting "Disable child process restrictions"; on others
 When Claude Code wants to open a web page (for example to log in), the launcher has set `BROWSER=termux-open-url`,
 which opens the page in your Android browser. If nothing opens:
 
+- check that your shell does not set `BROWSER` to something else (the launcher keeps an existing value);
 - check that `termux-open-url` exists (`termux-tools` package, part of every Termux installation);
 - copy the URL that Claude Code prints, open it in a browser yourself, and paste the code shown after login back
   into Claude Code.
@@ -409,12 +414,13 @@ example by running the copy in `versions/termux/` directly); start it with `clau
 npm uninstall -g @anthropic-ai/claude-code
 ```
 
-Run it, then run `claude-termux repair` if `claude-termux status` shows that `$PREFIX/bin/claude` is no longer the
-launcher. (`claude-termux uninstall` puts the moved file back.)
+Run it. Then, if `claude-termux status` shows `$PREFIX/bin/claude` as missing, run `claude-termux repair`; if it
+shows that `$PREFIX/bin/claude` is not the claude-code-termux launcher, re-run the installer. (`claude-termux uninstall` puts the moved file back.)
 
-## `Claude is managed by a package manager`
+<a id="claude-update-refuses-package-manager"></a>
+## `claude update` refuses because Claude thinks a package manager installed it
 
-`claude update` prints this when Claude Code was started through the glibc loader (`ld.so claude`, or a `grun`
+`claude update` refuses when Claude Code was started through the glibc loader (`ld.so claude`, or a `grun`
 style wrapper from another project): the loader belongs to the `glibc` package, so Claude believes a package manager
 owns it. Start Claude Code with `claude` (this project's launcher). `claude-termux status` shows whether
 `$PREFIX/bin/claude` and `~/.local/bin/claude` are this project's launchers.

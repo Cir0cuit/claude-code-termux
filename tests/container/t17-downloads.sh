@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # T17: the installer's download step against the local mirror with injected faults (mirror_server.py /__fault),
-# FIXES A2, A9, A11 and B T-ZST / T-INSTALLER (TST-4, TST-6, INS-1..4, INS-6):
+# FIXES A2, A9, A11 and T-ZST / T-INSTALLER (TST-4, TST-6, INS-1..4, INS-6):
 #   low storage on a small tmpfs HOME with Termux's real df; corrupt claude.zst -> plain fallback; bad checksum of
 #   the plain file -> refusal, nothing left; a live installer lock; a dropped connection resumed within the run;
 #   a stalled connection is cut and resumed; five failed attempts keep the partial file for the next run;

@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # Phone-filesystem fixture. Runs as root (docker --user 0 --entrypoint /system/bin/sh), then continues through the
 # normal termux-docker entrypoint, which drops to uid 1000 with a clean environment.
-#  - /bin -> /system/bin  (Android >= 9 layout; containers have no /bin, so /bin/sh would be ENOENT; SYNTHESIS C5)
+#  - /bin -> /system/bin  (Android >= 9 layout; containers have no /bin, so /bin/sh would be ENOENT; C5 in docs/DESIGN.md)
 #  - /system/bin/getprop  (fake; Termux's $PREFIX/bin/getprop wrapper execs it; the launcher reads the time zone,
 #                          the installer the 64-bit ABI list for its 32-bit refusal)
 # usage: phone-root.sh /t/container/SCRIPT [ARGS...]

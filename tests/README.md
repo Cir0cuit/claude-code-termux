@@ -90,8 +90,8 @@ CCT_TEST_CACHE=/path/cache tests/run.sh
   (`CCT_FAKE_RELEASE` in the containers), so a test can run the complete installer, including its final
   `claude install`, against it.
 - **Tags.** `network`: needs the real release server (SKIP when it cannot be reached or its `latest` is not NEW);
-  `upstream`: the test's `claude install` talks to the real server without downloading when upstream `latest` = NEW
-  (SKIP otherwise). `--offline` leaves out the `network` tests.
+  `upstream`: the test's `claude install` talks to the real server without downloading (SKIP when upstream `latest`
+  is known and is not NEW). `--offline` leaves out the `network` tests.
 - **Snapshots.** `tests-cct-base:<arch>` = pristine image + Termux second-stage bootstrap + `glibc-repo`, `glibc`,
   `termux-exec-glibc` (+ git, strace). Built once and cached across runs (rebuilt when the pristine image or the
   setup scripts change). `tests-cct-installed:<arch>-<run>` = base + `install.sh OLD` from the mirror, built once per

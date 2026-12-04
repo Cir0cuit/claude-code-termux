@@ -1,8 +1,7 @@
 # claude-code-termux
 
 Run the official Claude Code native binary directly in Termux on Android, with no proot and no Linux distribution
-container. Claude Code's own updater keeps working: `claude update`, background auto-update and release channels
-work as they do on a normal Linux machine.
+container. Claude Code's own updater keeps working: `claude update`, background auto-update and release channels.
 
 > **Disclaimer.** This is an unofficial community project. It is not affiliated with, endorsed by or
 > supported by Anthropic. It does not redistribute Claude Code: the installer downloads the unmodified official
@@ -17,11 +16,9 @@ work as they do on a normal Linux machine.
   Chromebooks) is accepted by the installer but most likely blocked by Android's seccomp filter; the installer tests
   this and stops with an explanation if so.
 - **Android 11 or newer.**
-- **About 1.2 GB of free space** in Termux's home storage (a fresh install refuses below about 1.1 GiB unless you
-  pass `--force`). See [Disk usage](#disk-usage).
-- A network connection for the first install. Claude Code itself needs an Anthropic account as usual.
-- Claude Code 2.1.330 or newer. Older versions can be installed, but the installer warns: the runtime in older
-  releases is not known to handle Android's seccomp filter.
+- **About 1.2 GB of free space** in Termux's home storage for the install (the installer refuses below 1100 MiB
+  unless you pass `--force`), and about 1 GB free for each Claude Code update. See [Disk usage](#disk-usage).
+- Claude Code 2.1.330 or newer. Older versions can be installed, but the installer warns that they may crash.
 
 ## Install
 
@@ -64,7 +61,7 @@ It ends with a short summary (`claude-termux: Claude Code X.Y.Z is installed ...
 claude
 ```
 
-Log in as usual. When Claude Code wants to open a browser, the launcher points it at `termux-open-url`, which opens
+When Claude Code wants to open a browser, the launcher points it at `termux-open-url`, which opens
 the page in your Android browser; you can also copy the printed URL by hand.
 
 **If the download is interrupted** (network loss, Ctrl-C, Termux closed, the phone killed the process), run the
@@ -96,7 +93,7 @@ Installer options:
 |---|---|
 | `stable`, `latest`, `X.Y.Z` | release channel or exact Claude Code version (default: the channel in Claude Code's settings, else `latest`) |
 | `--no-deps` | do not install Termux packages (`glibc` and `termux-exec-glibc` must already be installed) |
-| `--wrapper-only` | install or upgrade only this project's files; do not download Claude Code |
+| `--wrapper-only` | install or upgrade this project's files and the Termux packages it needs; do not download Claude Code |
 | `--force` | download again even if the version is already present (starting from zero); ignore the low-storage refusals |
 | `--uninstall [--purge]` | remove claude-code-termux (see [Uninstall](#uninstall)) |
 | `--version`, `-h`, `--help` | print the installer version or the help text |
@@ -105,8 +102,9 @@ Environment: `CLAUDE_TERMUX_ALLOW_ROOT=1` lets the installer run as root (not re
 `CLAUDE_TERMUX_DOWNLOAD_BASE` replaces the download base URL (default
 `https://downloads.claude.ai/claude-code-releases`).
 
-Re-running the installer is safe. It is also the way to repair or upgrade this project's files; a second run skips
-everything that is already in place and downloads nothing. Only one installer can download at a time; a second one
+Re-running the installer is safe. It is also the way to repair or upgrade this project's files: it rewrites them,
+installs only missing packages and downloads nothing when Claude Code is already installed. Versions that failed the
+start-up check are tested again at the next start. Only one installer can download at a time; a second one
 stops with `another claude-code-termux installer is running (process N)`.
 
 On a Termux installation that uses `pacman` instead of `apt`, the installer does not install packages. Install them
@@ -124,9 +122,8 @@ Claude's:
 
 - `claude update` updates to the newest version of your channel.
 - The interactive app checks for updates in the background (about 10 seconds after start, then every 30 minutes)
-  and installs them, as on any Linux machine. Claude Code does not run this check while a dialog (for example a
-  start-up or permission question) is open; this is Claude Code's own behaviour. `claude update` always works.
-- The release channel (`latest` or `stable`) is chosen in Claude Code's own settings, as usual.
+  and installs them.
+- The release channel (`latest` or `stable`) is Claude Code's `autoUpdatesChannel` setting.
 - `claude install 2.1.330` (or any version or channel) installs that version, including downgrades.
 
 New versions are downloaded by Claude into `~/.local/share/claude/versions/`. The next time `claude` starts, the
@@ -168,7 +165,7 @@ Warning: /data/data/com.termux/files/home/.local/bin/claude was not created by t
 Fix: If you put a launcher wrapper there on purpose, this is expected — new versions still install under $XDG_DATA_HOME/claude/versions, your launcher decides what runs, and automatic version cleanup is disabled on this machine (the installer cannot tell which version your launcher needs, so it keeps them all). To let Claude Code manage the launcher again, remove /data/data/com.termux/files/home/.local/bin/claude and run claude update.
 ```
 
-(Text as printed by Claude Code 2.1.330 and 2.1.333; later versions may word it differently.) **This is expected.**
+(Text as printed by Claude Code 2.1.330 and 2.1.333.) **This is expected.**
 `~/.local/bin/claude` is this project's launcher on purpose. Updates still install, and `claude doctor` still
 reports `Running: native`. "Automatic version cleanup is disabled" refers to Claude Code's own cleanup; this
 project does the cleanup instead, so old versions are not kept (see [Disk usage](#disk-usage)). You do not need to
@@ -245,9 +242,10 @@ Code expects its own launcher to be.
 
 - **Official binary, Termux glibc.** Claude Code's native build for Linux (glibc, arm64 or x64) is used unchanged.
   It runs on the `glibc` package from Termux's `glibc-repo`, not on Android's own C library.
-- **A rewritten copy, not a patched original.** The binary's ELF header names its loader as `/lib/ld-linux-*.so.1`,
-  which does not exist on Android. The launcher copies each new version to `~/.local/share/claude/versions/termux/`
-  and rewrites only the loader path in the copy (a few bytes of the ELF program header, done in pure bash). The
+- **A rewritten copy, not a patched original.** The binary's ELF header names its loader as
+  `/lib/ld-linux-aarch64.so.1` (arm64) or `/lib64/ld-linux-x86-64.so.2` (x64), which do not exist on Android. The
+  launcher copies each new version to `~/.local/share/claude/versions/termux/` and points the copy's loader entry
+  (PT_INTERP) at Termux's glibc loader: the new path is appended to the copy, in pure bash. The
   file Claude downloaded stays byte-identical, so Claude's updater never sees a modified file. The copy is executed
   directly, so Claude sees itself as a normal native installation, and its built-in search tools, which re-execute
   the binary under another name, keep working.
@@ -284,16 +282,20 @@ Maintainers: see [docs/DESIGN.md](docs/DESIGN.md) for the details and the eviden
 - **32-bit devices** and 32-bit-only Android on a 64-bit processor: not supported (Claude Code has no 32-bit build).
 - **x86_64 Android:** most likely blocked: Android's seccomp filter for x86_64 apps stops Termux's glibc before it
   starts. The installer tests this and stops with an explanation.
-- **Sandboxed Bash commands** (Claude Code's bubblewrap-based sandbox): not available on Android.
-- **Voice input:** does not work (it needs ALSA audio libraries, which Android does not provide).
+- **Sandboxed Bash commands:** Claude Code's sandbox needs `bubblewrap`, which Termux packages only in root-repo
+  (rooted phones).
+- **Voice input:** not supported: Claude Code's audio module needs `libasound.so.2`, which this project does not
+  install.
 - **DNS:** Claude Code resolves host names through glibc, which reads the nameservers from
   `$PREFIX/etc/resolv.conf` (Termux ships 8.8.8.8 and 8.8.4.4). It does not use Android's resolver, private DNS or a
   VPN's DNS. On networks that block public DNS servers, put a reachable nameserver into `$PREFIX/etc/resolv.conf`.
 - **Android 12 and newer: the phantom process killer** may kill Claude Code's child processes (shell commands,
   hooks, MCP servers) with signal 9 when many of them run. This is an Android feature that affects all of Termux,
   not this project. The Termux wiki describes how to turn it off ("phantom process killer").
-- **Commands outside Termux's `PATH`:** programs that Claude itself starts by an absolute path such as `/usr/bin/git`
-  do not exist on Android. Commands run through the Bash tool are not affected.
+- **Absolute `/bin` and `/usr/bin` paths started by Claude Code itself:** they are redirected to
+  `$PREFIX/glibc/bin`, where the installer links `sh`, `bash`, `env`, `dash`, `zsh`, `fish`, `python`, `python3`,
+  `node`, `perl` and `ruby`. Any other such path (for example `/usr/bin/git`) fails. Commands run through the Bash
+  tool are not affected.
 - **Started without the Termux app** (sshd, Tasker, `RUN_COMMAND`): the launcher sets the environment itself.
 
 If something fails, run `claude-termux doctor` and see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
