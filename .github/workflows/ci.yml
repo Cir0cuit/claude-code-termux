@@ -4,7 +4,9 @@ name: CI
 # mirrors and Anthropic's release server, takes minutes, and has not been run on GitHub's runners.
 on:
   push:
+    paths-ignore: ['**.md', 'docs/**']
   pull_request:
+    paths-ignore: ['**.md', 'docs/**']
 
 permissions:
   contents: read
