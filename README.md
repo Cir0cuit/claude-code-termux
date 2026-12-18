@@ -3,9 +3,21 @@
 Run the official Claude Code native binary directly in Termux on Android, with no proot and no Linux distribution
 container. Claude Code's own updater keeps working: `claude update`, background auto-update and release channels.
 
+Project page: https://cir0cuit.dev/claude-code-termux
+
 > **Disclaimer.** This is an unofficial community project. It is not affiliated with, endorsed by or
 > supported by Anthropic. It does not redistribute Claude Code: the installer downloads the unmodified official
 > binary from Anthropic's release server (`downloads.claude.ai`) and checks its sha256 against the release manifest.
+
+## Quick install
+
+In Termux from F-Droid or the Termux GitHub releases (not Google Play), on 64-bit ARM with Android 11 or newer:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Cir0cuit/claude-code-termux/main/install.sh | bash
+```
+
+Then start Claude Code with `claude`. The full [requirements](#requirements), installer steps and options are below.
 
 ## Requirements
 
