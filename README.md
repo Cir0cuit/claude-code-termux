@@ -1,5 +1,12 @@
 # claude-code-termux
 
+<p align="center"><img src="docs/hero.webp" alt="claude-code-termux: the official Claude Code binary in Termux, without proot or a distribution container" width="720"></p>
+
+[![Android 11 or newer](https://img.shields.io/badge/Android-11%2B-3ddc84?logo=android&logoColor=white)](#requirements)
+[![64-bit ARM (aarch64)](https://img.shields.io/badge/architecture-aarch64-lightgrey)](#requirements)
+[![Build status](https://img.shields.io/github/actions/workflow/status/Cir0cuit/claude-code-termux/ci.yml?branch=main&event=push&label=build&logo=github&logoColor=white)](https://github.com/Cir0cuit/claude-code-termux/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 Run the official Claude Code native binary directly in Termux on Android, with no proot and no Linux distribution
 container. Claude Code's own updater keeps working: `claude update`, background auto-update and release channels.
 
