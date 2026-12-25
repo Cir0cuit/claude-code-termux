@@ -1,9 +1,11 @@
 # claude-code-termux
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.webp">
-  <img src="docs/hero-light.webp" alt="claude-code-termux: the official Claude Code binary in Termux, without proot or a distribution container" width="100%">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.webp">
+    <img src="docs/hero-light.webp" alt="claude-code-termux: the official Claude Code binary in Termux, without proot or a distribution container" width="100%">
+  </picture>
+</p>
 
 [![Android 11 or newer](https://img.shields.io/badge/Android-11%2B-3ddc84?logo=android&logoColor=white)](#requirements)
 [![64-bit ARM (aarch64)](https://img.shields.io/badge/architecture-aarch64-lightgrey)](#requirements)
