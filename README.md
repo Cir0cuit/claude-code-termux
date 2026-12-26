@@ -159,7 +159,7 @@ claude: preparing Claude Code X.Y.Z for Termux...
 
 and takes a few seconds once per version (longer on slow storage). Before switching, the launcher runs a short
 **start-up check** of the new version in a private temporary directory: `--version`, the built-in search tool, a
-short start-up of the app, and starting one child process. If the new version fails the check, you keep using the
+short start-up of the app during which it has to start one child process. If the new version fails the check, you keep using the
 previous version and see one line:
 
 ```
@@ -202,7 +202,7 @@ the next start.
 claude-termux use 2.1.330
 ```
 
-selects a version that is on the device and **pins** it:
+switches to that version and **pins** it:
 
 ```
 claude-termux: now using Claude Code 2.1.330 (pinned). Claude's updater may still download newer versions; they are not used until you run: claude-termux unpin
@@ -226,23 +226,53 @@ removes the pin and switches to the newest waiting version, after the start-up c
 (`claude-termux: unpinned; now using Claude Code X.Y.Z`). Running the installer with a version or channel argument
 also removes a pin (`claude-termux: note: the pin on 2.1.330 was removed`).
 
-`claude-termux use` only works for a version that is on the device (`claude-termux status` lists them). Otherwise it
-prints `claude: Claude Code X.Y.Z is not on this device - install it first with: claude install X.Y.Z   (or: bash install.sh X.Y.Z)`.
+If the version is not on the device (`claude-termux status` lists those that are), `claude-termux use` asks whether to
+download it and then lets Claude's own updater do that (`--yes` answers the question in advance; without a terminal
+and without `--yes` nothing is downloaded and it prints how to install the version).
 `claude-termux use X.Y.Z --force` skips the start-up check (at your own risk).
 
 **A new version misbehaves** (it passed the start-up check, but something does not work): go back to the previous
 version and keep it.
 
 ```sh
-claude-termux status                    # is the older version still listed? then skip the next line
-curl -fsSL https://raw.githubusercontent.com/Cir0cuit/claude-code-termux/main/install.sh | bash -s -- 2.1.330
-claude-termux use 2.1.330
+claude-termux rollback
 ```
 
-The installer downloads the older version again (see above) and selects it; `claude-termux use` pins it, otherwise
-the next background update would bring the newer version back. When a fixed release is out, run
+This downloads the version you had before the current one again if necessary (see above; it asks first) and pins it,
+otherwise the next background update would bring the newer version back. If the current version is too broken to
+download anything, the message shows the installer command that does it instead. When a fixed release is out, run
 `claude-termux unpin` (it switches to the newest version that has been downloaded meanwhile; `claude update`
 afterwards gets the newest one).
+
+## On a phone
+
+Three optional helpers make Claude Code easier to use on a phone. All of them are off until you switch them on, each
+has an `off`, and `claude-termux uninstall` undoes them.
+
+```sh
+claude-termux keys on       # extra keys above the keyboard for Claude Code
+claude-termux notify on     # Android notification when Claude needs you or has finished
+claude-termux awake on      # keep the phone awake while Claude works
+```
+
+- **`keys`** replaces Termux's two rows of extra keys. New are `MODE` (Shift+Tab, which changes Claude Code's
+  permission mode and which touch keyboards lack) and `NL` (a new line in the prompt); swiping up on a key gives
+  a second one: `/` -> `@`, `-` -> `|`, `MODE` -> Home, `NL` -> End, `PGDN` -> `LOG` (Ctrl+O, the transcript). It adds a
+  marked block at the end of `~/.termux/termux.properties`; your own `extra-keys` line stays in the file and counts
+  again after `claude-termux keys off`.
+- **`notify`** needs the Termux:API app (from the same place as Termux itself) and `pkg install termux-api`; if one of
+  them is missing, the command says so. You get a notification when Claude waits for a permission or an answer, and
+  when it finishes a prompt after 30 seconds or more (`claude-termux notify on 120`: two minutes or more). Tapping it
+  opens Termux. It shows the name of the project directory and Claude Code's own message, never Claude's answer, but
+  like every notification it can appear on the lock screen.
+- **`awake`** takes the Termux wake lock when you send a prompt and releases it when Claude is done, so that Android does
+  not put a long task to sleep and the battery is spared the rest of the time. While Claude waits for your permission
+  in the middle of a task the lock stays. If you use `termux-wake-lock` yourself, note that there is only one such
+  lock: it is released as well.
+
+`notify` and `awake` are hooks. They are installed as a small local plugin (`phone@claude-code-termux`) with Claude
+Code's own `claude plugin` commands; this project does not edit your `settings.json` itself. Sessions that are already
+open have to be restarted once.
 
 ## The `claude-termux` command
 
@@ -250,12 +280,16 @@ afterwards gets the newest one).
 |---|---|
 | `claude-termux` or `claude-termux status` | wrapper version, selected Claude Code version (and whether it is pinned), versions on disk with sizes, versions that failed the start-up check (with the reason), glibc and termux-exec package versions, preload state, launcher health |
 | `claude-termux doctor` | status plus active checks (Termux build, glibc loader, preload links, whether the Android linker loads the preload, glibc links, DNS through glibc, launchers, npm leftover, `claude --version`, the built-in search tool, whether Claude Code can start a child process, failed versions, environment, free space, Android phantom-process note); each check prints `ok`, `note`, `WARN` or `FAIL`, with a fix where there is one; exit status 1 if a check fails |
+| `claude-termux report [--copy]` | the doctor's output plus device, Android and kernel details as one block for a bug report; your home directory and user name are replaced. `--copy` puts it on the Android clipboard (needs Termux:API) |
 | `claude-termux repair` | redo the runtime setup (packages if files are missing, links, preload test, configuration, launchers), then re-test versions that failed the start-up check |
-| `claude-termux use VERSION [--force]` | switch to a Claude Code version that is on the device and pin it (see [above](#staying-on-a-version-pinning)); `--force` skips the start-up check |
+| `claude-termux use VERSION [--force] [--yes]` | switch to a Claude Code version and pin it, after downloading it if it is not on the device (see [above](#staying-on-a-version-pinning)); `--force` skips the start-up check, `--yes` the question before a download |
+| `claude-termux rollback [--yes]` | the same for the version that ran before the current one |
 | `claude-termux unpin` | remove the pin and switch to the newest downloaded version |
 | `claude-termux retry` | re-run the start-up check for versions that failed it |
-| `claude-termux prune` | remove old versions that are no longer needed (it never removes a version a running session uses) |
-| `claude-termux self-update` | update claude-code-termux itself (downloads the current installer and runs it with `--wrapper-only`); this does not update Claude Code, use `claude update` for that |
+| `claude-termux prune` | remove old versions that are no longer needed (it never removes a version a running session uses) and say how much space that freed |
+| `claude-termux dns` | test the nameservers Claude Code uses; `dns auto` finds ones that work on this network, `dns set ADDRESS...` sets them, `dns reset` restores the original file (see [DNS](#what-does-not-work-or-may-not)) |
+| `claude-termux keys`, `notify`, `awake` | helpers for the phone, see [On a phone](#on-a-phone) |
+| `claude-termux self-update [--check]` | update claude-code-termux itself (downloads the current installer and runs it with `--wrapper-only`); this does not update Claude Code, use `claude update` for that. `--check` only says whether there is a newer release (`doctor` does so too) |
 | `claude-termux uninstall [--purge]` | remove claude-code-termux, see below |
 | `claude-termux version`, `claude-termux help` | version, help text |
 
@@ -286,9 +320,9 @@ Code expects its own launcher to be.
   leaves the launcher alone. Unless a version is pinned, the launcher runs the most recently installed version,
   which gives the same result as Claude's own symlink (updates, channel switches and `claude install X.Y.Z` all
   install a new file).
-- **Start-up check with fallback.** Before switching to a new version, the launcher runs it four times in a clean
+- **Start-up check with fallback.** Before switching to a new version, the launcher runs it three times in a clean
   environment and a private temporary directory (never in your project directory, so a project's hooks are not
-  run): `--version`, the built-in search tool, a short start-up, and starting one child process. If `--version` does
+  run): `--version`, the built-in search tool, and a short start-up in which it has to start one child process. If `--version` does
   not report the version, or a step crashes (for example with a blocked system call) or hits its time limit, the
   version is marked as failed, a warning is printed, and the previous version keeps running. `claude-termux status` shows the reason; `claude-termux retry` tests again.
 - **Environment.** The launcher also sets what Claude Code expects on Linux and Termux does not provide:
@@ -312,7 +346,9 @@ Maintainers: see [docs/DESIGN.md](docs/DESIGN.md) for the details and the eviden
   install.
 - **DNS:** Claude Code resolves host names through glibc, which reads the nameservers from
   `$PREFIX/etc/resolv.conf` (Termux ships 8.8.8.8 and 8.8.4.4). It does not use Android's resolver, private DNS or a
-  VPN's DNS. On networks that block public DNS servers, put a reachable nameserver into `$PREFIX/etc/resolv.conf`.
+  VPN's DNS. On networks that block public DNS servers, `claude-termux dns auto` looks for one that answers (it tries
+  the configured ones, 8.8.8.8, 1.1.1.1, 9.9.9.9 and the network's router) and writes it to
+  `$PREFIX/etc/resolv.conf`.
 - **Android 12 and newer: the phantom process killer** may kill Claude Code's child processes (shell commands,
   hooks, MCP servers) with signal 9 when many of them run. This is an Android feature that affects all of Termux,
   not this project. The Termux wiki describes how to turn it off ("phantom process killer").
@@ -326,7 +362,7 @@ If something fails, run `claude-termux doctor` and see [docs/TROUBLESHOOTING.md]
 
 ## Disk usage
 
-Each Claude Code version is a single file of about 400 MB. Because the file Claude downloaded is kept unchanged,
+Each Claude Code version is a single file of 300 to 400 MB. Because the file Claude downloaded is kept unchanged,
 the current version exists **twice**: the original in `~/.local/share/claude/versions/<version>` and the runnable
 copy in `~/.local/share/claude/versions/termux/<version>`. Together with the glibc packages (about 70 MB) that is
 about 0.9 GB.

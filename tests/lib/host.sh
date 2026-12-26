@@ -279,7 +279,7 @@ mirror_start() {
 	export MIRROR_PID MIRROR_PORT MIRROR_URL
 	host_curl --max-time 5 "http://127.0.0.1:$MIRROR_PORT/latest" >/dev/null || die "mirror server not answering"
 }
-mirror_stop() { [ -n "${MIRROR_PID:-}" ] && kill "$MIRROR_PID" 2>/dev/null; wait "$MIRROR_PID" 2>/dev/null; MIRROR_PID=; }
+mirror_stop() { [ -n "${MIRROR_PID:-}" ] && { kill "$MIRROR_PID" 2>/dev/null; wait "$MIRROR_PID" 2>/dev/null; }; MIRROR_PID=; }
 
 # ---- mock Anthropic API (per test) ----------------------------------------------------------------------------
 # mock_start SCENARIO OUTDIR -> sets MOCK_PID MOCK_URL

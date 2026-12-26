@@ -9,6 +9,9 @@ export DEBIAN_FRONTEND=noninteractive
 APT=(apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300)
 step() { local d=$1; shift; if "$@" </dev/null >>"$OUTD/apt.log" 2>&1; then ok "$d"; else bad "$d (see apt.log)"; tail -20 "$OUTD/apt.log"; finish; fi; }
 step "apt-get update" "${APT[@]}" update
+# what `pkg upgrade` runs: the image is older than the repository, and Termux packages carry no versioned dependencies - a
+# new git next to an old openssl does not even link
+step "apt-get full-upgrade" "${APT[@]}" full-upgrade
 step "install glibc-repo" "${APT[@]}" install glibc-repo
 step "apt-get update (glibc repo)" "${APT[@]}" update
 step "install glibc termux-exec-glibc git strace" "${APT[@]}" install --no-install-recommends glibc termux-exec-glibc git strace

@@ -44,7 +44,7 @@ The binary:
 | F4 | In the default mode (no `--tools`), the Bash tool's shell snapshot defines `grep`, `find`, `rg` as functions that `exec -a ugrep\|bfs\|rg <process.execPath>`. | V, V-src |
 | F5 | Run as `ld.so ./claude` (or `grun`), `process.execPath` is the loader: search tools silently find nothing, self-spawns run the bare loader. | V |
 | F6 | Non-pinned self-spawns (e.g. `claude --bg` starting its daemon) exec `~/.local/bin/claude`. Observed with strace. | V |
-| F7 | `BUN_OPTIONS="--preload ./file.js"` is honoured by the standalone binary; the preload runs before `--version`. With an absolute preload path, a report says Bun walks up to `/`, which an Android app may not read (REPORTED); the project uses a relative path. | V |
+| F7 | `BUN_OPTIONS="--preload ./file.js"` was honoured by the standalone binary up to 2.1.333. **No longer true:** see F18. | V |
 | F8 | Temp files follow `TMPDIR`; embedded `.node` addons are extracted to `$TMPDIR` and dlopen'ed; the audio addon needs `libasound.so.2` (voice cannot work). | V |
 | F9 | Without `TERMUX_VERSION` the cross-session socket directory falls back to `/tmp` and fails; with it, sockets go under `$PREFIX/tmp`. | V |
 | F12 | The user name comes from `$USER`, the time zone from `TZ` (unset = UTC). | V |
@@ -52,6 +52,8 @@ The binary:
 | F15 | `os.networkInterfaces()` has 6 call sites in the 2.1.333 bundle; 2 are not inside try/catch (a "is this host local" check for non-loopback hosts, and a host-path check). The call throws where netlink is denied. | V-src |
 | F16 | Everything in the 2.1.333 bundle resolves names with `dns.lookup` (libc); only a Datadog probe uses the c-ares resolver, which reads `/etc/resolv.conf`. | V-src, V |
 | F17 | `claude --init-only` loads the project settings of the directory it runs in and executes its `Setup` and `SessionStart` hooks without a trust dialog. | V (review finding SEC-1) |
+| F18 | Claude Code 2.1.352 and 2.1.358 ignore `BUN_OPTIONS=--preload` without a message (2.1.330 and 2.1.333 honour it). The changelog dates the change to 2.1.339: "compiled ahead of time; they ignore `BUN_INSPECT` and most `BUN_OPTIONS` flags". A `SessionStart` hook under `--init-only` (F17) starts a child process in all four versions, in 0.2 to 0.4 s, offline. | V, V-src |
+| F19 | `claude plugin marketplace add <dir>` / `plugin install` / `plugin uninstall` / `marketplace remove` work offline with a local directory in 2.1.330, 2.1.333, 2.1.352 and 2.1.358, keep the other settings, and read the plugin from that directory. Hooks for events a version does not know (`Interrupt` before 2.1.335) are ignored, not an error. | V |
 
 The updater:
 
@@ -91,7 +93,7 @@ Android restrictions:
 
 | Id | Fact | How verified |
 |---|---|---|
-| K2 | Under the arm64-equivalent app seccomp policy of Android 8 to 16, Claude Code behaves as unfiltered; only `epoll_pwait2` (Android <= 14) and `pidfd_open` (Android <= 10) are trapped, both issued by Bun, both recovered by its SIGSYS handler (F14). `BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2=1` removes the first: with it, all four start-up check steps run with no trap on Android 11-14. `pidfd_open` is issued on every child-process spawn, so on Android 8-10 every spawn depends on the handler; `--version`, `exec -a rg` and `--init-only` do not spawn, `Bun.spawnSync` does. | V-emu |
+| K2 | Under the arm64-equivalent app seccomp policy of Android 8 to 16, Claude Code behaves as unfiltered; only `epoll_pwait2` (Android <= 14) and `pidfd_open` (Android <= 10) are trapped, both issued by Bun, both recovered by its SIGSYS handler (F14). `BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2=1` removes the first: with it, all start-up check steps run with no trap on Android 11-14. `pidfd_open` is issued on every child-process spawn, so on Android 8-10 every spawn depends on the handler; `--version`, `exec -a rg` and `--init-only` do not spawn, `Bun.spawnSync` does. | V-emu |
 | K4 | The full architecture (launcher, bash, dash, git, multicall, hooks) passes the default-arguments scenario under the Android 14 and Android 8 arm64-equivalent filters with hard links and netlink denied. | V-emu |
 | K5 | Under the x86_64-native Android policy, Termux's x86_64 glibc dies in `ld.so` on the legacy `access` syscall (exit 159) before Bun's handler exists. | V-emu |
 | K6 | With masked procfs, no hard links, no netlink, commands still work; `os.networkInterfaces()` throws (F15). | V-emu |
@@ -197,6 +199,7 @@ src/installer.sh           installer body (template for install.sh)
 src/libexec/launcher       hot path
 src/libexec/adopt          adoption: copy + set-interp + gate + select + pin + prune, plus --heal
 src/libexec/set-interp     PT_INTERP rewrite
+src/libexec/phone-hook     Claude Code hooks: Android notifications, wake lock
 src/libexec/common.sh      shared helpers (runtime glue, preload test, stubs, packages, uninstall, messages)
 src/bin/claude-termux      management command
 tools/build.sh             assembles install.sh; --check fails if install.sh is stale (CI)
@@ -230,6 +233,11 @@ $PREFIX/libexec/claude-code-termux/preload/lib64                  -> lib   (cove
 $PREFIX/bin/claude              stub (regular file, 0755)
 $PREFIX/bin/claude-termux       symlink -> ../libexec/claude-code-termux/claude-termux
 $HOME/.local/bin/claude         stub (regular file, 0755)
+$PREFIX/libexec/claude-code-termux/phone-hook   hook program of the phone plugin
+$PREFIX/libexec/claude-code-termux/phone.conf   notify / awake on or off            (only after one was switched on)
+$PREFIX/libexec/claude-code-termux/plugin/      local plugin marketplace of these hooks   (only while one is on)
+$PREFIX/tmp/claude-code-termux-phone/           turn.<session>, note.<session>, held, lock
+$PREFIX/etc/resolv.conf(.pre-claude-code-termux)   only after `claude-termux dns set | auto`: ours, and the original
 $PREFIX/glibc/etc/resolv.conf   -> $PREFIX/etc/resolv.conf                       (only if missing)
 $PREFIX/glibc/etc/hosts         -> $PREFIX/etc/hosts (else /system/etc/hosts)    (only if missing)
 $PREFIX/glibc/bin/<i>           -> $PREFIX/bin/<i>  for sh bash env dash zsh fish python python3 node perl ruby,
@@ -242,11 +250,12 @@ $RT/<ver>                       runnable copy (PT_INTERP rewritten); exists only
                                 mtime = mtime of the pristine file it was copied from
 $RT/.selected                   one line: the selected version (mtime rules below)
 $RT/.pinned                     one line: the version pinned by `claude-termux use` (absent = not pinned)
+$RT/.previous                   one line: the version selected before the current one (`claude-termux rollback`)
 $RT/<ver>.bad                   gate-failure marker (reason, status, date, wrapper version);
                                 mtime = mtime of the copy that was tested
 $RT/.lock/pid                   adoption lock (mkdir lock); $RT/.lock.stale.<pid> while being stolen
 $RT/.<name>.tmp.<pid>           in-flight files of process <pid> (copy, .selected, .pinned, .bad)
-$TMPDIR/claude-gate.<pid>.XXXXXX/home       private HOME and cwd of a start-up check (mode 700; spawn.js)
+$TMPDIR/claude-gate.<pid>.XXXXXX/home       private HOME and cwd of a start-up check (mode 700; .claude/settings.json, spawn.ok)
 $TMPDIR/claude-doctor.XXXXXX                private directory of doctor's spawn check
 $TMPDIR/claude-code-termux.XXXXXX           installer stage directory (payload files)
 $TMPDIR/claude-code-termux.log              output of apt and `claude install` (installer, repair)
@@ -407,13 +416,14 @@ under `timeout -s KILL T`, T = 120 s (`CLAUDE_TERMUX_GATE_TIMEOUT`).
 - a. `<tmp> --version` must exit 0 and print `c`.
 - b. `exec -a rg <tmp> --version` from a bionic bash with the dual preload (the multicall self-exec the Bash tool's
   search functions do, F2-F4): a crash-like result fails.
-- c. `<tmp> --init-only` (starts the event loop and the runtime; exits 0 in ~0.3 s for 2.1.333, offline too): a
-  crash-like result fails; a normal non-zero exit does not (the flag may disappear upstream).
-- d. `<tmp> --version` with `BUN_OPTIONS=--preload ./spawn.js` (F7; relative path, the cwd is the private home),
-  where `spawn.js` makes Bun start `$PREFIX/bin/true` once (`Bun.spawnSync`): the one step that makes Claude Code
-  start a child process (DC16, DEV-2). Only a crash fails, reason
-  `process spawn (Bun.spawnSync)`; any normal exit passes, because the `BUN_OPTIONS` mechanism may disappear
-  upstream.
+- c. `<tmp> --init-only` with a `SessionStart` hook in the private `settings.json` (F17, F18): starts the event loop and
+  the runtime, and makes Claude Code start a child process the way it starts every hook, `/bin/sh -c` (DC16, DEV-2).
+  A crash-like result fails; a normal non-zero exit does not (the flag may disappear upstream). After a crash that was
+  not a time-out the step runs once more without the hook: if that passes, the reason is `process spawn (hook)`, else
+  `--init-only`. The hook leaves a file `spawn.ok`. The gate does not insist on it (the hook mechanism may change
+  upstream, and a false failure blocks updates), but doctor says `ok` only when the file is there and warns otherwise:
+  up to 0.2.0 this was a Bun preload script, and when Claude Code stopped loading it (F18) both the gate and the
+  doctor went on reporting success without testing anything.
 
 "Crash-like" = exit status >= 126 (126/127 exec failure; 128+N signal: 159 SIGSYS, 139 SEGV, 132 ILL, 134 ABRT, 137
 timeout kill) or output containing a crash banner (`Bun has crashed`, `panic(`, `Bad system call`, `Segmentation
@@ -614,10 +624,38 @@ and then checks that the installed `VERSION` is the announced one (`the update d
 `status` (default; `Claude Code: X (pinned)`, versions with `waiting (pinned to X; claude-termux unpin)`, `not
 adopted yet`, `download in progress or incomplete` or the failure reason; `preload: ok|OFF (unloadable on this
 device)|BROKEN`), `doctor` (active checks, exit 1 on any FAIL; includes the preload self-test, `Claude Code can start
-child processes` = gate step d from a private temp directory, and a pin note), `repair` (packages if their files are
+child processes` = the hook of gate step c from a private temp directory, and a pin note), `repair` (packages if their files are
 missing, glue, preload self-test, config, stubs, then `adopt --retry`), `use <version> [--force]` (`adopt --select
 --pin`), `unpin` (`adopt --unpin`), `retry` (`adopt --retry`), `prune` (`adopt --prune`), `self-update`,
 `uninstall [--purge]`, `version`, `help`. The pin and its waiting version are explained in the README.
+
+`status` also shows the space all versions take, the version before the current one and which phone features are on;
+`prune` says what it freed and which copies a running session keeps.
+
+**`use` and `rollback`.** `select_version` records the version it replaces in `.previous`; `rollback` is `use` of that
+version. A version that is not on the device is downloaded by `claude install <version>` (from `$HOME`, SEC-1): Claude's
+updater works while pinned, verifies the signed manifest, and an explicit version is the one thing a pin note would
+contradict, so the launcher's note is suppressed for this call (`CCT_NO_PIN_NOTE`, removed before the exec). A
+download of this size is never started unasked: on a terminal there is a question, elsewhere only `--yes` counts.
+
+**`dns`** (former open item 2). `resolv.conf` is what glibc uses (G4); bionic does not read it. A server is tested with one
+query for `api.anthropic.com` sent through bash's `/dev/udp` (the bootstrap has no `dig`). `auto` takes the first two that
+answer of: the configured ones, 8.8.8.8, 1.1.1.1, 9.9.9.9, and `.1` / `.254` of the interface's network - a guess at the
+router, because apps can read neither Android's DNS servers nor, from Android 13, the routing table (K11). Doctor compares
+with a look-up through bionic, which tells a blocked DNS server from a missing network. The first change keeps the original
+file; `reset` and uninstall put it back.
+
+**Phone features** (`notify`, `awake`, `keys`; all off by default). `notify` and `awake` are hooks in a plugin that Claude's own
+commands install (F19). Rejected: editing `settings.json` (the bootstrap has no JSON tool, F18 removed the way to use
+Claude's own runtime, and the file is the user's) and passing `--settings` from the launcher (arguments are passed through
+untouched, and it would shadow a user's own `--settings`). The hooks call `phone-hook` by absolute path, guarded by
+`[ ! -x ... ]`, so `self-update` updates them and a leftover plugin does nothing. `phone-hook` prints nothing, always
+exits 0 and does everything slow detached (`setsid`), because Claude waits for it. The wake lock is held while a file
+`turn.<session>` of a live process exists (pid plus start time); one worker at a time compares that with `held`. `Stop` does
+not fire on an interrupt, `Interrupt` does (2.1.335). The lock stays during a permission prompt: no hook fires when the
+user answers, so releasing it there would leave the rest of the task without it. `keys` appends a marked block to the
+`termux.properties` the app reads (the last assignment of a property wins; the app skips symlinks) with a macro `SHIFT TAB`,
+which Termux 0.118.0 and newer turn into a real Shift+Tab (`TerminalExtraKeys.java`).
 
 doctor and the preload mode: config `dual` and the test fails -> `FAIL  the Android linker cannot load the dual
 preload: <msg>` (fix: `claude-termux repair`); config `off` and the test fails -> `WARN  preload is off: ...` (nothing
@@ -664,7 +702,7 @@ fixed in 0.2.0 unless noted.
 | Id | Finding | Resolution |
 |---|---|---|
 | DEV-1 | An unloadable bionic half of the dual preload showed as `preload: ok`, and the gate blamed the Claude version. | Preload self-test, `CCT_PRELOAD_MODE`, gate without preload, doctor FAIL. |
-| DEV-2 | The gate never made Bun spawn a child. | Gate step d and the doctor check. |
+| DEV-2 | The gate never made Bun spawn a child. | A step of the gate and the doctor check; a hook since 0.3.0 (F18). |
 | DEV-3 | `TZ=GMT+03:00` from the property means the opposite offset in `$TZ`. | Mapped to `Etc/GMT-3` (K14). |
 | DEV-4 | 32-bit-only Android on a 64-bit CPU got the advice to install the 64-bit app. | Detected via `ro.product.cpu.abilist64`. |
 | DEV-5 | Two SIGKILLs during the gate (low memory, phantom killer) marked a good version bad. | "Killed by the system": not marked. |
@@ -713,17 +751,17 @@ T-GATE, T-ZST or T-INSTALLER are that plan's labels for the groups of checks tha
 
 1. Which features reach the two unguarded `os.networkInterfaces()` call sites (F15), which throw when netlink is
    denied (Android 13+, K11).
-2. DNS on networks that block 8.8.8.8 or use private DNS: no mitigation beyond documenting
-   `$PREFIX/etc/resolv.conf`.
+2. DNS: `claude-termux dns` finds a reachable server on request, but nothing follows the phone from one network to the
+   next, and Android's private DNS and a VPN's DNS are still not used.
 3. A later install of `bash-glibc`/`glibc-runner`, which may replace our `$PREFIX/glibc/bin` links (then `/bin/sh` in
    the glibc process becomes glibc bash).
 4. termux-exec library layouts: the 2.x name (`libtermux-exec-ld-preload.so`) and the 1.x name
    (`libtermux-exec.so`) are both detected; a future 3.x layout is unknown.
 5. Signature verification of the first download (`manifest.json.sig`, GPG, U14): not done; only the manifest
    sha256 over HTTPS is checked. Later versions are downloaded and checked by Claude's own updater.
-6. Stability of the externally-managed-launcher mode in future Claude Code releases (verified with 2.1.330 and
-   2.1.333), of the wording of its Warning/Fix lines, of `--init-only` and `BUN_OPTIONS` (the gate treats a normal
-   exit of steps c and d as a pass for this reason), and of server-side gates (dpkg probe, manifest signature
+6. Stability of the externally-managed-launcher mode in future Claude Code releases (verified with 2.1.330, 2.1.333,
+   2.1.352 and 2.1.358), of the wording of its Warning/Fix lines, of `--init-only` and of hooks under it (the gate
+   treats a normal exit of step c as a pass for this reason), and of server-side gates (dpkg probe, manifest signature
    enforcement).
 7. Disk usage: the two-copies-per-version cost (~800 MB on arm64). A stub in place of the pristine file would halve
    it, but an older running session would then re-download the pristine file (U8); not adopted.
@@ -732,10 +770,10 @@ T-GATE, T-ZST or T-INSTALLER are that plan's labels for the groups of checks tha
 
 `tests/run.sh` runs the acceptance tests in `termux/termux-docker` containers against a local release mirror (with
 compressed artefacts and fault injection), fake version binaries and a mock Anthropic API; see
-[tests/README.md](../tests/README.md). The default set is T01-T12, T14 and T16-T19 on x86_64 (T12 under the
+[tests/README.md](../tests/README.md). The default set is T01-T12, T14 and T16-T22 on x86_64 (T12 under the
 emulated Android 14 seccomp filter); `--arch aarch64` runs it on the arm64 image under qemu, where the checks that
 need `/proc/<pid>/exe` or ptrace are skipped visibly; T13 (aarch64 smoke) and T15 (interactive TUI auto-update,
-needs `pyte`) are opt-in. Tests tagged `network` (T02, T03, T13, T15) need the real release server, because
+needs `pyte`) are opt-in. Tests tagged `network` (T02, T03, T13, T15, T22) need the real release server, because
 Claude's own updater cannot be redirected. CI (`.github/workflows/ci.yml`) runs shellcheck, `tools/build.sh --check`
 and `bash -n install.sh` on every push and pull request; the container suite is not part of CI and is run
 locally.

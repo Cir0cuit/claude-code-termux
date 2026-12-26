@@ -12,8 +12,8 @@ process, the environment and free space, and prints a fix for `WARN` and `FAIL` 
 `claude-termux status` shows which Claude Code versions are on the device, which one is selected or pinned, and why
 a version failed the start-up check.
 
-If you hit a problem that is not listed here, please report it together with the output of
-`claude-termux doctor`.
+If you hit a problem that is not listed here, please report it together with the output of `claude-termux report`
+(the doctor's output plus device details, without your user name; `--copy` puts it on the clipboard).
 
 ## Quick reference
 
@@ -27,7 +27,7 @@ If you hit a problem that is not listed here, please report it together with the
 | Network errors, `EAI_AGAIN`, `getaddrinfo`, `api.anthropic.com` cannot be resolved | glibc uses `$PREFIX/etc/resolv.conf`, which this network blocks, or a DNS link is missing | [details](#dns-failures) |
 | `claude: Claude Code X failed the Termux start-up check (...); staying on Y` | a new version crashed in the start-up check; you keep the previous one | [details](#a-new-version-failed-the-start-up-check) |
 | `the start-up check of Claude Code X was killed by the system (low memory?)` | Android killed the check; nothing is marked | [details](#the-start-up-check-was-killed-interrupted-or-could-not-run) |
-| A new version starts but misbehaves | a bug in that release | [details](#a-new-version-misbehaves) |
+| A new version starts but misbehaves | a bug in that release | `claude-termux rollback`, [details](#a-new-version-misbehaves) |
 | `claude update` says "Successfully updated", but `claude --version` shows the old version | a version is pinned with `claude-termux use` | [details](#claude-says-it-updated-but-the-old-version-still-runs) |
 | `claude: no runnable Claude Code version is available` | no version passed the start-up check, or none is on disk | [details](#no-runnable-claude-code-version-is-available) |
 | Installer: `the download was interrupted`, or it seems stuck | network loss or a stalled connection | [details](#installer-download-interrupted) |
@@ -36,6 +36,7 @@ If you hit a problem that is not listed here, please report it together with the
 | Installer refuses because of free space; `claude` cannot prepare a new version | not enough storage | [details](#low-disk-space) |
 | Shell commands, hooks or MCP servers die with signal 9; `[Process completed (signal 9) - press Enter]` | Android's phantom process killer | [details](#processes-killed-with-signal-9-phantom-process-killer) |
 | `claude: note: the selected version was dated in the future (device clock was wrong); corrected` | the clock was wrong when a version was installed | [details](#messages-about-the-clock-and-the-pin-marker) |
+| No notification, the wake lock stays, extra keys do not appear | Termux:API missing, or a session from before | [details](#notifications-keep-awake-and-extra-keys) |
 | Login does not open a browser | `termux-open-url` missing or not working | [details](#login-and-the-browser) |
 | Installer says this is the Google Play build | the Play build has no glibc packages and cannot run the binary | [details](#google-play-build-of-termux) |
 | `claude doctor` / `claude update`: launcher "was not created by the native installer" | expected with this project | [details](#the-launcher-note-in-claude-doctor-and-claude-update) |
@@ -51,7 +52,7 @@ Status 159 is 128 + 31, the SIGSYS signal: Android's seccomp filter for apps blo
   expected on x86_64 Android, where the filter blocks a system call inside glibc's own loader. There is no fix in
   this project; Claude Code cannot run natively on such a device.
 - **In the start-up check of a new version:** the version is marked as failed and you stay on the previous one, see
-  [below](#a-new-version-failed-the-start-up-check). A reason that starts with `process spawn (Bun.spawnSync)`
+  [below](#a-new-version-failed-the-start-up-check). A reason that starts with `process spawn (hook)`
   means the version crashed while starting a child process. Please report it with your Android version.
 - **While Claude Code runs:** the launcher sets `BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2=1` (avoids the one system
   call that Android 11 to 14 block for Claude Code). It only sets it if it is unset: make sure your shell does not set
@@ -143,9 +144,13 @@ Claude Code resolves names through Termux's glibc, which reads the nameservers f
 setting or a VPN's DNS. Termux ships `8.8.8.8` and `8.8.4.4` there.
 
 - If doctor says `$PREFIX/glibc/etc/resolv.conf is missing or dangling`: run `claude-termux repair`.
-- If the network blocks public DNS servers (some company, school or hotel networks): edit `$PREFIX/etc/resolv.conf`
-  and put a nameserver there that this network allows (for example the router's address), one line per server:
-  `nameserver <address>`.
+- If doctor says `although Android can: this network blocks the nameservers that glibc uses` (some company, school or
+  hotel networks do): run `claude-termux dns auto`. It asks the configured servers, some public ones and the router of
+  the network, and writes the first two that answer to `$PREFIX/etc/resolv.conf`. If none does, look up the DNS
+  address in the Android Wi-Fi settings and run `claude-termux dns set <address>`. `claude-termux dns` tests the
+  current servers; `claude-termux dns reset` restores the original file, for example when you are back on another
+  network.
+- If it says `neither through Termux glibc nor through Android`: the phone has no working connection.
 
 ## A new version failed the start-up check
 
@@ -155,18 +160,18 @@ Message (always printed once, even outside a terminal):
 claude: Claude Code X failed the Termux start-up check (<reason>); staying on Y. Details: claude-termux status
 ```
 
-Before switching to a version that Claude's updater installed, the launcher runs it four times in a clean
+Before switching to a version that Claude's updater installed, the launcher runs it three times in a clean
 environment and a private temporary directory: `--version` (must print the version), the built-in search tool
-(`exec -a rg`), a short start-up (`--init-only`) and a start of one child process (`process spawn
-(Bun.spawnSync)`). Each step has a time limit of 120 seconds. If `--version` does not exit 0 with the version, or a
+(`exec -a rg`) and a short start-up (`--init-only`) during which a hook makes it start one child process. If that last
+step crashes it is run once more without the hook, to tell `--init-only` from `process spawn (hook)`. Each step has a time limit of 120 seconds. If `--version` does not exit 0 with the version, or a
 step crashes (a signal, an exit status of 126 or more, or crash output such as `Bun has crashed`, `panic(` or
 `Segmentation fault`) or hits its time limit, the version is marked as failed
-and you keep using the previous one; a normal non-zero exit of the last three steps is not a failure. Nothing else
+and you keep using the previous one; a normal non-zero exit of the last two steps is not a failure. Nothing else
 is needed: the next update from Claude (or a fixed release) is tested again automatically, and the launcher does
 not test the failed file again on every start.
 
 - `claude-termux status` shows the reason, for example `--version: SIGSEGV, status 139`,
-  `process spawn (Bun.spawnSync): SIGSYS (blocked system call), status 159`,
+  `process spawn (hook): SIGSYS (blocked system call), status 159`,
   `--init-only: killed or timed out, status 137` (the step hit its time limit), or
   `--version: not found or loader missing, status 127` (the file could not be executed).
 - `claude-termux retry` runs the check again (useful after `claude-termux repair` or a Termux package upgrade).
@@ -200,14 +205,24 @@ The version passed the start-up check, but something does not work in it. Go bac
 and pin it:
 
 ```sh
-claude-termux status                    # still listed? then only the last line is needed
-curl -fsSL https://raw.githubusercontent.com/Cir0cuit/claude-code-termux/main/install.sh | bash -s -- 2.1.330
-claude-termux use 2.1.330
+claude-termux rollback
 ```
 
-(Replace `2.1.330` with the version you want.) The previous version's file is normally deleted as soon as the new
-version runs, so the installer has to download it again. Without the pin, Claude's background update would bring
+The previous version's file is normally deleted as soon as the new version runs, so it has to be downloaded again;
+`rollback` asks first and lets Claude's own updater do it. Without the pin, Claude's background update would bring
 the newer version back at the next check. When a fixed release is out, run `claude-termux unpin`.
+
+- For another version than the previous one: `claude-termux use 2.1.330`.
+- `no earlier version is recorded yet`: the switch happened before claude-code-termux 0.3.0; use `claude-termux use`.
+- If the current version cannot even download: re-run the installer with the version you want, then pin it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Cir0cuit/claude-code-termux/main/install.sh | bash -s -- 2.1.330
+```
+
+```sh
+claude-termux use 2.1.330
+```
 
 ## Claude says it updated, but the old version still runs
 
@@ -317,9 +332,25 @@ The way out by hand (the installer's final message names it too): run `termux-ch
 group or a single mirror, then `pkg update` and the installer again. Waiting until the mirror has finished its sync
 also helps.
 
+## Notifications, keep-awake and extra keys
+
+- `notifications need the Termux:API app and the termux-api package`: install both. The app must come from the same
+  place as Termux (F-Droid or GitHub), because the two are only allowed to talk to each other with the same signature.
+- `the Termux:API app does not answer`: the package is installed but the app is not, comes from another place, or was
+  never opened. On Android 13 and newer also allow its notifications.
+- `claude-termux notify test` works, but Claude Code sends nothing: restart sessions that were open when you switched it
+  on; `/hooks` in Claude Code must list the hooks of the plugin `phone`. A prompt that took less than the limit (30
+  seconds) is not notified on purpose. `disableAllHooks` in Claude's settings switches these hooks off as well.
+- The Termux notification says "wake lock held" although Claude is idle: a Claude Code that Android killed in the middle
+  of a task could not release it. The next prompt in any session, or `claude-termux awake off`, does. On Claude Code
+  before 2.1.335 the same happens after you interrupt a task with Esc, until the next prompt has finished.
+- The extra keys do not change after `claude-termux keys on`: close Termux completely (its notification: Exit) and open it
+  again. If your `~/.termux/termux.properties` is a symlink, Termux ignores it; the keys then go to
+  `~/.config/termux/termux.properties`.
+
 ## Low disk space
 
-Each Claude Code version is about 400 MB and is kept twice (the original plus the runnable copy); during an update
+Each Claude Code version is 300 to 400 MB and is kept twice (the original plus the runnable copy); during an update
 old and new version exist side by side. Messages:
 
 - Installer, fresh install:

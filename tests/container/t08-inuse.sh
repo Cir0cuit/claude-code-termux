@@ -6,8 +6,7 @@ OLDV=$(current_version) NEWV=$CCT_NEW
 [ "$OLDV" = "$NEWV" ] && NEWV=$CCT_OLD
 section "a long-running $OLDV process"
 rm -f "$OUTD/release" "$OUTD/ready"
-CCT_HOLD_RELEASE=$OUTD/release CCT_HOLD_READY=$OUTD/ready BUN_OPTIONS="--preload /t/container/js/hold.js" \
-	claude --version </dev/null >"$OUTD/holder.out" 2>"$OUTD/holder.err" &
+CCT_HOLD_RELEASE=$OUTD/release CCT_HOLD_READY=$OUTD/ready claude --settings "$(hook_settings hold)" --init-only </dev/null >"$OUTD/holder.out" 2>"$OUTD/holder.err" &
 HPID=$!
 for _ in $(seq 300); do [ -s "$OUTD/ready" ] && break; sleep 0.2; done
 check "holder process started" test -s "$OUTD/ready"
@@ -26,6 +25,7 @@ assert_contains "new launch runs $NEWV" "$SOUT" "$NEWV (Claude Code)"
 is_qemu || check "in-use runnable copy $OLDV kept" test -x "$RT/$OLDV"
 check_not "old pristine $OLDV pruned (not in use by path)" test -e "$VERS/$OLDV"
 run_cap prune claude-termux prune
+is_qemu || assert_contains "prune says that $OLDV is kept for a running session" "$OUT" "kept, a running session still uses it: $OLDV"
 is_qemu || check "explicit prune keeps the in-use copy" test -x "$RT/$OLDV"
 assert_eq "holder still alive" "$(kill -0 "$CPID" 2>/dev/null && echo yes)" yes
 
@@ -33,7 +33,6 @@ section "old process exits"
 touch "$OUTD/release"
 wait "$HPID"
 assert_eq "holder exit 0" "$?" 0
-assert_contains "holder printed $OLDV" "$(cat "$OUTD/holder.out")" "$OLDV"
 run_cap l2 claude --version
 assert_contains "runs $NEWV" "$SOUT" "$NEWV"
 check_not "runnable copy $OLDV pruned after exit" test -e "$RT/$OLDV"
