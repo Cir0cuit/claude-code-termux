@@ -7,11 +7,12 @@
  * MODE 1: segfault always.
  * MODE 2: --version ok, `rg` ok, everything else (--init-only, ...) segfaults.
  * MODE 3: --version ok, argv0=rg dies with SIGSYS (blocked system call).
- * MODE 4: all fine ("good"): --version prints VER, rg prints a ripgrep line, --init-only exits 3 (a normal non-zero
- *         exit is not a failure), --env prints the environment, --exec PATH ARGS execve()s, --sleep N sleeps.
+ * MODE 4: all fine ("good"): --version prints VER, rg prints a ripgrep line, --init-only runs the probe hook of the
+ *         start-up check like Claude does (creates spawn.ok) and exits 3 (a normal non-zero exit is not a failure), --env prints the environment, --exec PATH ARGS execve()s, --sleep N sleeps.
  * MODE 5: --version prints a wrong version (9.9.9).
  * MODE 6: sleeps forever (gate timeout).
- * MODE 7: like MODE 4, but segfaults whenever BUN_OPTIONS is set (gate step d: the Bun.spawnSync preload).
+ * MODE 7: like MODE 4, but segfaults when --init-only finds a settings file with a hook (gate step c: a version that
+ *         cannot start a child process); without one --init-only is fine.
  * MODE 8: --version kills itself with SIGKILL (status 137 long before the timeout: "killed by the system").
  *
  * Every mode: if CCT_FAKE_LOG names a file, each invocation appends "VER|cwd|arg1|arg2..." to it first. The
@@ -32,10 +33,23 @@
 #endif
 extern char **environ;
 
+/* the start-up check's private settings.json is there */
+static int has_hook(void) {
+  const char *d = getenv("CLAUDE_CONFIG_DIR");
+  char p[4096];
+  if (!d) return 0;
+  snprintf(p, sizeof p, "%s/settings.json", d);
+  return !access(p, R_OK);
+}
+
 static int good(int argc, char **argv, const char *a0, int isver) {
   if (!strcmp(a0, "rg")) { puts("ripgrep 0.0.0 (fake)"); return 0; }
   if (isver) { puts(VER " (Claude Code)"); return 0; }
-  if (argc > 1 && !strcmp(argv[1], "--init-only")) return 3;
+  if (argc > 1 && !strcmp(argv[1], "--init-only")) {
+    FILE *o;
+    if (has_hook() && (o = fopen("spawn.ok", "w"))) fclose(o);
+    return 3;
+  }
   if (argc > 1 && !strcmp(argv[1], "--env")) {
     for (char **e = environ; *e; e++) puts(*e);
     printf("ARGV0=%s\n", argv[0]);
@@ -87,7 +101,7 @@ int main(int argc, char **argv) {
 #elif MODE == 6
   for (;;) sleep(1000);
 #elif MODE == 7
-  if (getenv("BUN_OPTIONS")) raise(SIGSEGV);
+  if (argc > 1 && !strcmp(argv[1], "--init-only") && has_hook()) raise(SIGSEGV);
   return good(argc, argv, a0, isver);
 #elif MODE == 8
   if (isver) raise(SIGKILL);

@@ -1,0 +1,180 @@
+#!@TERMUX_PREFIX@/bin/bash
+# shellcheck disable=SC2239 # the installer replaces @TERMUX_PREFIX@ with the absolute Termux prefix
+# claude-code-termux phone-hook: Android notifications and keep-awake for Claude Code (`claude-termux notify`,
+# `claude-termux awake`).
+#
+#   phone-hook UserPromptSubmit | Stop | StopFailure | Interrupt | Notification | SessionEnd     (hook JSON on stdin)
+#   phone-hook --sync-wake      take or release the wake lock, whichever the running turns ask for
+#
+# Claude Code starts it as a hook of the plugin phone@claude-code-termux and waits for it, so it must return at
+# once: no fork before the last step, and everything slow (each termux-* command starts an Android service) runs
+# detached. It prints nothing (the output of a UserPromptSubmit hook would become part of the conversation) and
+# always exits 0: a phone feature must never disturb Claude.
+#
+# State, in $PREFIX/tmp/claude-code-termux-phone (the Termux app clears it when it is closed):
+#   turn.<session>   Claude works on a prompt: start time, pid of that Claude, start time of that process
+#   note.<session>   a notification of that session is showing
+#   held             the wake lock was taken by us      lock   serializes --sync-wake
+
+shopt -u nullglob failglob dotglob nocaseglob nocasematch extglob 2>/dev/null
+unset POSIXLY_CORRECT
+CCT_PREFIX='@TERMUX_PREFIX@'
+CCT_LIBEXEC=$CCT_PREFIX/libexec/claude-code-termux
+D=$CCT_PREFIX/tmp/claude-code-termux-phone
+event=${1:-}
+
+CCT_NOTIFY=0 CCT_AWAKE=0 CCT_NOTIFY_AFTER=30
+# shellcheck source=/dev/null
+[ -r "$CCT_LIBEXEC/phone.conf" ] && . "$CCT_LIBEXEC/phone.conf" 2>/dev/null
+case $CCT_NOTIFY_AFTER in '' | *[!0-9]*) CCT_NOTIFY_AFTER=30 ;; esac
+
+# REPLY = start time of process PID (field 22 of its stat file): a recycled pid has another one
+proc_start() {
+  local line=''
+  REPLY=''
+  { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 0
+  line=${line##*) }
+  # shellcheck disable=SC2086 # split on purpose
+  set -- $line
+  REPLY=${20:-}
+}
+
+# True while the Claude process that wrote the turn file $1 is alive; removes the file of a dead one.
+turn_alive() {
+  local pid='' start=''
+  { IFS= read -r _ && IFS= read -r pid && IFS= read -r start; } < "$1" 2>/dev/null
+  case $pid in
+    '' | *[!0-9]*) ;;
+    *)
+      if kill -0 "$pid" 2>/dev/null; then
+        proc_start "$pid"
+        [ -z "$start" ] || [ -z "$REPLY" ] || [ "$start" = "$REPLY" ] && return 0
+      fi
+      ;;
+  esac
+  rm -f -- "$1"
+  return 1
+}
+
+if [ "$event" = --sync-wake ]; then
+  [ -d "$D" ] || mkdir -m 700 -- "$D" 2>/dev/null || exit 0
+  # Prompts and answers can follow each other faster than Android takes the lock: one worker at a time, and each
+  # one looks at what is wanted now, not at what its event wanted.
+  exec 9> "$D/lock" || exit 0
+  flock -w 60 9 || exit 0
+  want=0
+  for f in "$D"/turn.*; do
+    [ -f "$f" ] || continue
+    turn_alive "$f" && want=1
+  done
+  [ "$CCT_AWAKE" = 1 ] || want=0
+  if [ "$want" = 1 ] && [ ! -e "$D/held" ]; then
+    timeout 20 "$CCT_PREFIX/bin/termux-wake-lock" 9>&- && : > "$D/held"
+  elif [ "$want" = 0 ] && [ -e "$D/held" ]; then
+    timeout 20 "$CCT_PREFIX/bin/termux-wake-unlock" 9>&- && rm -f -- "$D/held"
+  fi
+  exit 0
+fi
+
+[ "$CCT_NOTIFY" = 1 ] || [ "$CCT_AWAKE" = 1 ] || exit 0
+
+IFS= read -r -d '' -n 65536 json
+[ "${#json}" -lt 65536 ] || cat > /dev/null # a very long prompt: take it all, or Claude gets a broken pipe
+
+# field NAME -> REPLY: a string field of the JSON object, undecoded, first occurrence. (Inside a JSON string every
+# quote is escaped, so text of the user or of Claude cannot look like a field.)
+field() {
+  local rest=${json#*"\"$1\":"} re='^[[:space:]]*"(([^"\\]|\\.)*)"'
+  REPLY=''
+  [ "$rest" != "$json" ] || return 0
+  [[ ${rest:0:2000} =~ $re ]] && REPLY=${BASH_REMATCH[1]}
+}
+# decode -> REPLY as plain text on one line, without control characters
+decode() {
+  REPLY=${REPLY//\\\//\/}
+  printf -v REPLY '%b' "${REPLY//\\\"/\"}"
+  REPLY=${REPLY//[[:cntrl:]]/ }
+}
+
+field session_id
+sid=${REPLY//[!A-Za-z0-9-]/}
+[ -n "$sid" ] || exit 0
+[ -d "$D" ] || mkdir -m 700 -- "$D" 2>/dev/null || exit 0
+turn=$D/turn.$sid
+note=$D/note.$sid
+printf -v now '%(%s)T' -1
+
+detach() { setsid "$@" < /dev/null > /dev/null 2>&1 & }
+sync_wake() {
+  if [ "$CCT_AWAKE" = 1 ] || [ -e "$D/held" ]; then
+    detach "$CCT_LIBEXEC/phone-hook" --sync-wake
+  fi
+}
+# notify TEXT: one notification per session (a new one replaces it); tapping it brings Termux to the front
+notify() {
+  local cwd user=${TERMUX__USER_ID:-}
+  [ "$CCT_NOTIFY" = 1 ] || return 0
+  case $user in '' | *[!0-9]*) user=0 ;; esac
+  field cwd
+  decode
+  cwd=${REPLY%/}
+  : > "$note"
+  detach timeout 20 "$CCT_PREFIX/bin/termux-notification" --id "claude-$sid" --group claude-code --priority high \
+    --sound --title "Claude Code: ${cwd##*/}" --content "$1" \
+    --action "$CCT_PREFIX/bin/am start --user $user -n com.termux/com.termux.app.TermuxActivity"
+}
+unnotify() {
+  [ -e "$note" ] || return 0
+  rm -f -- "$note"
+  detach timeout 20 "$CCT_PREFIX/bin/termux-notification-remove" "claude-$sid"
+}
+# duration SECONDS -> REPLY
+duration() {
+  if [ "$1" -ge 3600 ]; then
+    REPLY="$(($1 / 3600)) h $(($1 % 3600 / 60)) min"
+  elif [ "$1" -ge 60 ]; then
+    REPLY="$(($1 / 60)) min $(($1 % 60)) s"
+  else
+    REPLY="$1 s"
+  fi
+}
+
+case $event in
+  UserPromptSubmit)
+    # $PPID is Claude: the hook command `exec`s this script
+    proc_start "$PPID"
+    printf '%s\n%s\n%s\n' "$now" "$PPID" "$REPLY" > "$turn"
+    sync_wake
+    unnotify
+    ;;
+  Stop | StopFailure)
+    start=''
+    { IFS= read -r start < "$turn"; } 2>/dev/null
+    rm -f -- "$turn"
+    sync_wake
+    case $start in '' | *[!0-9]*) exit 0 ;; esac
+    # a short turn: you are still looking at it
+    [ $((now - start)) -ge "$CCT_NOTIFY_AFTER" ] || exit 0
+    duration $((now - start))
+    if [ "$event" = Stop ]; then
+      notify "Finished after $REPLY"
+    else
+      notify "Stopped by an API error after $REPLY"
+    fi
+    ;;
+  Interrupt)
+    rm -f -- "$turn"
+    sync_wake
+    ;;
+  Notification)
+    field message
+    decode
+    notify "${REPLY:-Claude needs your attention}"
+    ;;
+  SessionEnd)
+    rm -f -- "$turn"
+    sync_wake
+    unnotify
+    ;;
+esac
+exit 0

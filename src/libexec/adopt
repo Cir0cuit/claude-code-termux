@@ -23,6 +23,7 @@
 #   RT/.selected      selected version; mtime = mtime of the pristine file it was made from (while pinned or
 #                     after --select: the mtime of the newest pristine file, so that nothing looks newer)
 #   RT/.pinned        version pinned by `claude-termux use`: nothing else is adopted while it exists
+#   RT/.previous      version that was selected before the current one (`claude-termux rollback`)
 #   RT/<ver>.bad      start-up check failed; mtime = mtime of the copy that failed (= of its pristine file)
 #   RT/.lock/pid      adoption lock        RT/.<name>.tmp.<pid>   in-flight files of process <pid>
 
@@ -347,7 +348,7 @@ gate_verdict() {
 
 # gate VER FILE -> 0 pass, 1 FAIL (GATE_REASON, GATE_STATUS set), 2 the check itself could not run
 gate() {
-  local c=$1 bin=$2 t=${CLAUDE_TERMUX_GATE_TIMEOUT:-120} tmp=${TMPDIR:-$CCT_PREFIX/tmp} rc=0
+  local c=$1 bin=$2 t=${CLAUDE_TERMUX_GATE_TIMEOUT:-120} tmp=${TMPDIR:-$CCT_PREFIX/tmp} rc=0 reason status
   GATE_REASON=''
   GATE_STATUS=''
   GATE_WHY=''
@@ -411,19 +412,24 @@ gate() {
     gate_step "$t" "$CCT_PREFIX/bin/bash" -c 'exec -a rg "$1" --version' bash "$bin"
     gate_verdict 'embedded rg (exec -a rg)' crash || rc=$?
   fi
-  # c. full initialisation (event loop, config, addons). A normal non-zero exit is not a failure: the flag
-  #    may disappear upstream one day.
+  # c. full initialisation (event loop, config, addons) including one child process: a SessionStart hook in the
+  #    private settings (DEV-2). On Android 8-10 every spawn survives only through Bun's SIGSYS recovery, which
+  #    neither step above exercises. Only a crash is a failure: the flag or the hook may change upstream one day.
   if [ "$rc" -eq 0 ]; then
+    cct_spawn_prepare "$GATE_DIR/home" || true
     gate_step "$t" "$bin" --init-only
     gate_verdict '--init-only' crash || rc=$?
-  fi
-  # d. Bun starts a child process (DEV-2). On Android 8-10 every spawn survives only through Bun's SIGSYS
-  #    recovery, which none of the steps above exercises. Again only a crash is a failure: the BUN_OPTIONS
-  #    mechanism may disappear upstream.
-  if [ "$rc" -eq 0 ] && printf '%s\n' "$CCT_SPAWN_JS" > "$GATE_DIR/home/spawn.js" 2>/dev/null; then
-    GATE_ENV+=('BUN_OPTIONS=--preload ./spawn.js')
-    gate_step "$t" "$bin" --version
-    gate_verdict 'process spawn (Bun.spawnSync)' crash || rc=$?
+    # A crash: with the child process or without it? One more run without the hook names the culprit. Not after a
+    # time-out: that would double the wait.
+    if [ "$rc" -eq 1 ] && [ "$GR_RC" -ne 137 ]; then
+      reason=$GATE_REASON status=$GATE_STATUS
+      rm -f -- "$GATE_DIR/home/.claude/settings.json"
+      gate_step "$t" "$bin" --init-only
+      if gate_verdict '--init-only' crash; then
+        reason="process spawn (hook)${reason#--init-only}"
+      fi
+      GATE_REASON=$reason GATE_STATUS=$status
+    fi
   fi
 
   rm -rf -- "$GATE_DIR"
@@ -576,6 +582,12 @@ select_version() {
     return 1
   fi
   rm -f -- "$RT/$v.bad"
+  # what `claude-termux rollback` goes back to; losing it is harmless
+  if [ -n "$CUR" ] && [ "$CUR" != "$v" ]; then
+    if printf '%s\n' "$CUR" > "$RT/.previous.tmp.$$" 2>/dev/null; then
+      mv -f -- "$RT/.previous.tmp.$$" "$RT/.previous" 2>/dev/null || rm -f -- "$RT/.previous.tmp.$$"
+    fi
+  fi
   return 0
 }
 
@@ -815,9 +827,12 @@ prune_pristine_pinned() {
 }
 
 # prune SEL. Never leaves VERS, never follows a symlink, never deletes a runnable copy a live process executes.
+# Sets PRUNE_KEPT: the runnable copies that stay only because a process still runs them.
+PRUNE_KEPT=''
 prune() {
   local sel=$1 f v inuse rt_real
   local -a old=()
+  PRUNE_KEPT=''
   prune_temps
   [ -n "$sel" ] || return 0
 
@@ -844,7 +859,10 @@ prune() {
     if [ -n "$inuse" ]; then
       for v in "${old[@]}"; do
         case $'\n'"$inuse"$'\n' in
-          *$'\n'"$rt_real/$v"$'\n'* | *$'\n'"$rt_real/$v (deleted)"$'\n'*) continue ;;
+          *$'\n'"$rt_real/$v"$'\n'* | *$'\n'"$rt_real/$v (deleted)"$'\n'*)
+            PRUNE_KEPT+=" $v"
+            continue
+            ;;
         esac
         rm -f -- "${RT:?}/${v:?}"
       done
@@ -1124,6 +1142,7 @@ do_prune() {
   CUR=$CCT_SEL
   read_pin
   prune "$CCT_SEL"
+  [ -z "$PRUNE_KEPT" ] || cct_say "kept, a running session still uses it:$PRUNE_KEPT"
 }
 
 CUR=''

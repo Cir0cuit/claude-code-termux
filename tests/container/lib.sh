@@ -106,7 +106,7 @@ sig_ignored() {
 
 # ---- fake "Claude" binaries (tests/fixtures/fake.c, built on the host, mounted at /fakes) -------------------------
 #   good-<ver> (MODE 4) for 90.0.1-90.0.4, 91.0.1-91.0.3, 92.0.1-92.0.3, 93.0.1-93.0.3; segv 99.0.8; initcrash 99.0.4;
-#   rgsigsys 99.0.3; wrongver 99.0.9; hang 99.0.6; spawncrash 99.0.5 (crashes when BUN_OPTIONS is set);
+#   rgsigsys 99.0.3; wrongver 99.0.9; hang 99.0.6; spawncrash 99.0.5 (crashes when a hook makes it start a child);
 #   selfkill 99.0.7 (--version dies of SIGKILL at once); good-99.0.6 (a good build of the version `hang` claims)
 have_fakes() { [ -n "${CCT_FAKES:-}" ] && [ -x "$CCT_FAKES/good-90.0.1" ]; }
 # stage_fake NAME VERSION [MTIME-EPOCH]: put a fake into VERS/VERSION the way Claude's updater does (temp + rename)
@@ -180,10 +180,20 @@ load_config() {
 	C_LDSO=$(bash -c '. "$1" 2>/dev/null; printf %s "${CCT_LDSO:-}"' _ "$LIBEXEC/config")
 	C_ARCH=$(bash -c '. "$1" 2>/dev/null; printf %s "${CCT_ARCH:-}"' _ "$LIBEXEC/config")
 }
-# Run claude with a Bun preload probe script (F7: BUN_OPTIONS --preload is honoured by the standalone binary)
-probe_env() { # NAME [extra env assignments...]
+# run_hook NAME PROBE [env arguments...]: `claude --init-only` with container/probes/PROBE.sh as a SessionStart hook (F17,
+# F18: Bun preload scripts, which did this before, are ignored since Claude Code 2.1.339). SOUT = what the probe
+# wrote to $CCT_PROBE_OUT; it `exec`s, so that its $PPID is the Claude process.
+hook_settings() { printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","timeout":300,"command":"exec %s/bin/bash /t/container/probes/%s.sh"}]}]}}' "$P" "$1"; }
+run_hook() {
+	local n=$1 probe=$2
+	shift 2
+	rm -f "$OUTD/$n.probe"
+	run_cap "$n" env "$@" CCT_PROBE_OUT="$OUTD/$n.probe" claude --settings "$(hook_settings "$probe")" --init-only
+	SOUT=$(cat "$OUTD/$n.probe" 2>/dev/null)
+}
+probe_env() { # NAME [env arguments...]
 	local n=$1
 	shift
-	run_cap "$n" env "$@" BUN_OPTIONS="--preload /t/container/js/env-probe.js" claude --version
+	run_hook "$n" env "$@"
 }
 probe_get() { sed -n "s/^CCT_ENV $1=//p" <<<"$SOUT" | head -n1; }

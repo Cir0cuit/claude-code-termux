@@ -95,10 +95,10 @@ show "$LASTLOG" 40
 assert_contains "claude doctor: Running: native" "$OUT" "Running: native"
 assert_contains "claude doctor: runs the runnable copy" "$OUT" "versions/termux/$WANT"
 
-section "launcher environment (Bun preload probe)"
+section "launcher environment (SessionStart hook probe)"
 probe_env envprobe -u TZ
 assert_eq "LD_PRELOAD = dual-libc preload (literal \$LIB)" "$(probe_get LD_PRELOAD)" "$LIBEXEC/preload/\$LIB/libtermux-exec.so"
-assert_eq "execPath = runnable copy" "$(probe_get execPath)" "$RT/$WANT"
+if is_qemu; then skip "execPath = runnable copy ($QEMU_WHY)"; else assert_eq "execPath = runnable copy" "$(probe_get execPath)" "$RT/$WANT"; fi
 assert_eq "PREFIX" "$(probe_get PREFIX)" "$P"
 assert_eq "TMPDIR" "$(probe_get TMPDIR)" "$P/tmp"
 assert_eq "USER (F12)" "$(probe_get USER)" "$(id -un)"

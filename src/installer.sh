@@ -31,7 +31,7 @@ set -euo pipefail
 shopt -u nullglob failglob dotglob nocaseglob nocasematch extglob 2>/dev/null || true
 unset POSIXLY_CORRECT
 
-CCT_VERSION='0.2.0'
+CCT_VERSION='0.3.0'
 CCT_DEFAULT_BASE='https://downloads.claude.ai/claude-code-releases'
 CCT_MIN_CLAUDE='2.1.330' # F14: first version confirmed to carry Bun's SIGSYS (seccomp) handler
 CCT_FRESH_NEED_MB=1100   # download + pristine file + runnable copy of a ~400 MB binary
@@ -917,6 +917,7 @@ summary() {
   say "  start:    claude"
   say "  update:   claude update          (Claude also updates itself in the background)"
   say "  health:   claude-termux status   (or: claude-termux doctor)"
+  say "  phone:    claude-termux keys on  (Shift+Tab and new-line keys; more: claude-termux help)"
   if [ -n "$CCT_PIN" ] && [ "$CCT_PIN" = "$CCT_SEL" ]; then
     say "  pinned:   Claude Code $CCT_PIN stays in use until you run: claude-termux unpin"
   fi

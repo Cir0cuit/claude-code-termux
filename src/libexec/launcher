@@ -113,9 +113,10 @@ case ${1:-} in
     pin=
     [ -r "$RT/.pinned" ] && { IFS= read -r pin < "$RT/.pinned"; } 2>/dev/null
     # only a version number is ever printed: the marker's content is not trusted to be terminal-safe (NEW-4)
-    [[ $pin =~ $version_re ]] && echo "claude: note: Claude Code is pinned to $pin (claude-termux use); updates are downloaded but not used until you run: claude-termux unpin" >&2
+    [ -z "${CCT_NO_PIN_NOTE:-}" ] && [[ $pin =~ $version_re ]] && echo "claude: note: Claude Code is pinned to $pin (claude-termux use); updates are downloaded but not used until you run: claude-termux unpin" >&2
     ;;
 esac
+unset CCT_NO_PIN_NOTE # set by `claude-termux use` for the download it asks Claude's updater for
 
 # Self-heal: cheap stats here, repairs in adopt --heal.
 preload_ok=1

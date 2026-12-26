@@ -106,7 +106,7 @@ gate_case() { # FAKE VERSION REASON-SUBSTRING [env assignments for the start...]
 	rm -f "$VERS/$v"
 }
 if ! have_fakes; then
-	skip "gate steps b-d, hang and system-kill cases with fake binaries: ${CCT_FAKES_NOTE:-no fakes}"
+	skip "gate steps b-c, hang and system-kill cases with fake binaries: ${CCT_FAKES_NOTE:-no fakes}"
 else
 	gate_case rgsigsys 99.0.3 'embedded rg (exec -a rg): SIGSYS'
 	gate_case initcrash 99.0.4 '--init-only: SIGSEGV'
@@ -191,9 +191,9 @@ else
 	assert_eq ".selected = 99.0.6" "$(selected)" "99.0.6"
 	check_not "the marker of the replaced file is gone" test -e "$RT/99.0.6.bad"
 	CUR=$(selected)
-	# A6: gate step d runs `--version` with BUN_OPTIONS=--preload ./spawn.js (Bun.spawnSync of $PREFIX/bin/true).
-	# Last, because a gate without step d adopts this fake and prunes $CUR.
-	gate_case spawncrash 99.0.5 'process spawn (Bun.spawnSync)'
+	# A6: gate step c runs `--init-only` with a SessionStart hook, which needs a child process.
+	# Last, because a gate without that hook adopts this fake and prunes $CUR.
+	gate_case spawncrash 99.0.5 'process spawn (hook): SIGSEGV'
 
 	# A6: the doctor runs the same spawn check on the selected version (here selected without the gate)
 	section "claude-termux doctor: a selected version that cannot start child processes"

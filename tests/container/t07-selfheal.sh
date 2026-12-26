@@ -12,14 +12,14 @@ chmod 755 "$HOME/envscript.sh"
 spawn_probe() { # NAME [env...]
 	local n=$1
 	shift
-	run_cap "$n" env "$@" CCT_SPAWN_SCRIPT="$HOME/envscript.sh" BUN_OPTIONS="--preload /t/container/js/spawn-probe.js" claude --version
+	run_hook "$n" spawn "$@" CCT_SPAWN_SCRIPT="$HOME/envscript.sh"
 }
 spawn_ok() { grep -q "^CCT_SPAWN $1 ok" <<<"$SOUT"; }
 
 section "baseline: children of the Claude process"
 spawn_probe base
-assert_contains "claude runs" "$SOUT" "$CUR"
-for c in bash coreutils bash-grandchild shell-true env-shebang; do check "child '$c' works" spawn_ok "$c"; done
+assert_rc "claude runs" 0
+for c in hook-shell bash coreutils bash-grandchild env-shebang; do check "child '$c' works" spawn_ok "$c"; done
 
 section "~/.local/bin/claude replaced by a symlink to the pristine binary (official installer layout)"
 rm -f "$STUB" && ln -s "$VERS/$CUR" "$STUB"
@@ -56,14 +56,14 @@ show "$LASTLOG" 10
 assert_rc "repair exits 0" 0
 check "\$PREFIX/glibc/bin/sh restored" test -e "$P/glibc/bin/sh"
 spawn_probe d3
-check "shell:true child works again" spawn_ok shell-true
+check "the hook's /bin/sh works again" spawn_ok hook-shell
 
 section "dangling bionic preload link, repairable"
 ln -sfn "$P/lib/does-not-exist.so" "$BL"
 spawn_probe e1
-assert_contains "claude works" "$SOUT" "$CUR"
+assert_rc "claude works" 0
 check "preload link repaired" test -e "$BL"
-for c in bash coreutils env-shebang; do check "child '$c' works" spawn_ok "$c"; done
+for c in hook-shell bash coreutils env-shebang; do check "child '$c' works" spawn_ok "$c"; done
 
 section "dangling bionic preload, NOT repairable (termux-exec libraries gone)"
 unset LD_PRELOAD # children of this test shell would otherwise preload the missing library themselves
@@ -71,15 +71,14 @@ mkdir -p "$HOME/libbak"
 for f in "$P"/lib/libtermux-exec*.so; do [ -e "$f" ] || [ -L "$f" ] && mv "$f" "$HOME/libbak/"; done
 spawn_probe f1
 show "$LASTLOG" 8
-assert_rc "claude --version exits 0" 0
-assert_contains "claude works" "$SOUT" "$CUR"
+assert_rc "claude --init-only exits 0" 0
 for c in bash coreutils bash-grandchild; do check "bionic child '$c' still works (no dangling LD_PRELOAD, G9)" spawn_ok "$c"; done
 check "launcher warns" grep -q '^claude:' <<<"$SERR"
-run_cap f2 env BUN_OPTIONS="--preload /t/container/js/env-probe.js" claude --version
+probe_env f2
 assert_eq "LD_PRELOAD not exported" "$(probe_get LD_PRELOAD)" "<unset>"
 mv "$HOME"/libbak/* "$P/lib/"
 [ "${CCT_PHONE_ENV:-1}" = 1 ] && phone_env
-run_cap f3 env BUN_OPTIONS="--preload /t/container/js/env-probe.js" claude --version
+probe_env f3
 assert_eq "dual preload back once the libraries return" "$(probe_get LD_PRELOAD)" "$LIBEXEC/preload/\$LIB/libtermux-exec.so"
 check_not "no warning once healthy" grep -q '^claude:' <<<"$SERR"
 
@@ -133,9 +132,9 @@ assert_eq "config: CCT_PRELOAD_MODE='off'" "$(cfg_mode)" "'off'"
 run_cap u-status claude-termux status
 assert_contains "status: preload: OFF (unloadable on this device)" "$OUT" "preload: OFF (unloadable on this device)"
 spawn_probe u-spawn
-assert_contains "claude works with the preload off" "$SOUT" "$CUR"
+assert_rc "claude works with the preload off" 0
 for c in bash coreutils bash-grandchild; do check "bionic child '$c' works (no unloadable LD_PRELOAD handed down)" spawn_ok "$c"; done
-run_cap u-env env BUN_OPTIONS="--preload /t/container/js/env-probe.js" claude --version
+probe_env u-env
 assert_eq "the launcher exports no LD_PRELOAD while the mode is off" "$(probe_get LD_PRELOAD)" "<unset>"
 run_cap u-doctor2 claude-termux doctor
 assert_rc "doctor exits 0 once the mode is off (a warning, nothing to repair)" 0
@@ -156,7 +155,7 @@ assert_eq "config: CCT_PRELOAD_MODE='dual' again" "$(cfg_mode)" "'dual'"
 run_cap u-status2 claude-termux status
 assert_contains "status: preload: ok" "$OUT" "preload: ok ("
 [ "${CCT_PHONE_ENV:-1}" = 1 ] && phone_env
-run_cap u-env2 env BUN_OPTIONS="--preload /t/container/js/env-probe.js" claude --version
+probe_env u-env2
 assert_eq "the dual preload is exported again" "$(probe_get LD_PRELOAD)" "$DUAL"
 run_cap u-doctor4 claude-termux doctor
 assert_rc "doctor exits 0" 0

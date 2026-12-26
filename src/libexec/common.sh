@@ -18,10 +18,12 @@ CCT_LOG_NAME='claude-code-termux.log' # in $TMPDIR: output of apt and `claude in
 CCT_VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.+_-]+)?$'
 # G5: termux-exec-glibc rewrites /bin/X and /usr/bin/X to $PREFIX/glibc/bin/X; these names get a link to bionic.
 CCT_GLUE_BINS=(sh bash env dash zsh fish python python3 node perl ruby)
-# DEV-2: the spawn probe of the start-up check and of the doctor. Bun loads it through
-# BUN_OPTIONS="--preload ./spawn.js" (a relative path on purpose: with an absolute one Bun walks up to "/",
-# which an Android app may not read) and has to start one child process.
-CCT_SPAWN_JS='const r=Bun.spawnSync([process.env.PREFIX+"/bin/true"]);process.exit(r.exitCode===0?0:97)'
+# DEV-2, F18: the spawn probe of the start-up check and of the doctor: the settings.json of a private
+# CLAUDE_CONFIG_DIR. `claude --init-only` runs its SessionStart hook (F17), so Claude has to start a real child
+# process (/bin/sh, the way it starts every hook), and that child leaves the file spawn.ok in the private working
+# directory. (Up to 0.2.0 a Bun preload script did this; since 2.1.339 Claude Code ignores it, and the check passed
+# without having tested anything. Hence the file: "nothing crashed" is not proof that a child ran.)
+CCT_SPAWN_SETTINGS='{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":": > spawn.ok"}]}]}}'
 
 # ---------------------------------------------------------------------------------------------------------
 # messages
@@ -42,6 +44,14 @@ cct_err() {
   else
     printf '%s: %s\n' "${CCT_TAG:-claude-termux}" "$*" >&2
   fi
+}
+
+# cct_spawn_prepare DIR: DIR becomes a private HOME for the spawn probe (run with cwd = HOME = DIR and
+# CLAUDE_CONFIG_DIR = DIR/.claude; afterwards DIR/spawn.ok exists if a child process ran).
+cct_spawn_prepare() {
+  rm -f -- "$1/spawn.ok"
+  mkdir -p -- "$1/.claude" 2> /dev/null &&
+    { printf '%s\n' "$CCT_SPAWN_SETTINGS" > "$1/.claude/settings.json"; } 2> /dev/null
 }
 
 # ---------------------------------------------------------------------------------------------------------
@@ -755,6 +765,83 @@ cct_install_deps() {
 }
 
 # ---------------------------------------------------------------------------------------------------------
+# optional phone features (`claude-termux notify | awake | keys | dns`): what uninstall has to undo as well
+
+CCT_PLUGIN=phone@claude-code-termux
+CCT_KEYS_BEGIN='# >>> claude-code-termux extra keys >>>'
+CCT_KEYS_END='# <<< claude-code-termux extra keys <<<'
+CCT_DNS_MARK='# written by claude-termux dns'
+
+# Runs one of Claude's own plugin commands. From $HOME (SEC-1), stdin closed, output in $CCT_LOG.
+cct_plugin_cmd() {
+  (cd -- "$HOME" && exec timeout --foreground -s KILL 120 "$CCT_PREFIX/bin/claude" plugin "$@") \
+    < /dev/null >> "${CCT_LOG:-/dev/null}" 2>&1
+}
+
+# Takes the hook plugin out of Claude's settings (Claude does that itself) and releases our wake lock.
+cct_phone_off() {
+  local d=$CCT_PREFIX/tmp/claude-code-termux-phone rc=0
+  if [ -d "$CCT_LIBEXEC/plugin" ]; then
+    cct_plugin_cmd uninstall "$CCT_PLUGIN" || rc=1
+    cct_plugin_cmd marketplace remove "${CCT_PLUGIN#*@}" || rc=1
+    if [ "$rc" -eq 0 ]; then
+      rm -rf -- "${CCT_LIBEXEC:?}/plugin"
+      cct_say "removed the plugin $CCT_PLUGIN from Claude's settings"
+    fi
+  fi
+  if [ -e "$d/held" ]; then
+    timeout 20 "$CCT_PREFIX/bin/termux-wake-unlock" > /dev/null 2>&1 < /dev/null || true
+  fi
+  rm -rf -- "$d"
+  return "$rc"
+}
+
+# REPLY = the termux.properties the Termux app reads: the first of its two places that is a regular file (the app
+# ignores symlinks). With `create`: else the first place where nothing is. Fails when there is none.
+cct_termux_properties() {
+  local f
+  for f in "$HOME/.termux/termux.properties" "$HOME/.config/termux/termux.properties"; do
+    REPLY=$f
+    [ ! -f "$f" ] || [ -L "$f" ] || return 0
+  done
+  [ "${1:-}" = create ] || return 1
+  for f in "$HOME/.termux/termux.properties" "$HOME/.config/termux/termux.properties"; do
+    REPLY=$f
+    [ -e "$f" ] || [ -L "$f" ] || return 0
+  done
+  return 1
+}
+
+cct_keys_present() { # FILE: holds our complete block
+  grep -qxF -- "$CCT_KEYS_BEGIN" "$1" 2> /dev/null && grep -qxF -- "$CCT_KEYS_END" "$1" 2> /dev/null
+}
+
+# Removes our block from FILE; everything else stays as it is. A file that holds nothing else is removed.
+cct_keys_strip() {
+  local f=$1 t="$1.tmp.$$"
+  cct_keys_present "$f" || return 0
+  if ! cp -p -- "$f" "$t" 2> /dev/null ||
+    ! sed "/^$CCT_KEYS_BEGIN\$/,/^$CCT_KEYS_END\$/d" "$f" > "$t"; then
+    rm -f -- "$t"
+    return 1
+  fi
+  if [ -s "$t" ]; then
+    mv -f -- "$t" "$f"
+  else
+    rm -f -- "$t" "$f"
+  fi
+}
+
+cct_reload_termux() { timeout 20 "$CCT_PREFIX/bin/termux-reload-settings" > /dev/null 2>&1 < /dev/null; }
+
+# Puts back the resolv.conf that `claude-termux dns set | auto` replaced. Returns 1 when there is nothing of ours.
+cct_dns_restore() {
+  local f=$CCT_PREFIX/etc/resolv.conf
+  grep -qF -- "$CCT_DNS_MARK" "$f" 2> /dev/null && [ -f "$f$CCT_BACKUP_SUFFIX" ] || return 1
+  mv -f -- "$f$CCT_BACKUP_SUFFIX" "$f"
+}
+
+# ---------------------------------------------------------------------------------------------------------
 # uninstall (shared by `claude-termux uninstall` and `install.sh --uninstall`)
 
 # NEW-6: what killed runs of ours left in the temp directory DIR (nothing ever cleans $PREFIX/tmp on Android):
@@ -796,7 +883,7 @@ cct_clean_temps() {
     if [ ! -d "$f" ] || [ -L "$f" ]; then
       continue
     fi
-    if [ -e "$f/spawn.js" ]; then
+    if [ -e "$f/spawn.js" ] || [ -e "$f/.claude/settings.json" ]; then # spawn.js: releases up to 0.2.0
       rm -rf -- "$f" && cct_say "removed $f"
     else
       rmdir -- "$f" 2> /dev/null && cct_say "removed $f"
@@ -828,6 +915,18 @@ cct_uninstall() {
       cct_say "skipped XDG_DATA_HOME (not an absolute path)"
       ;;
   esac
+
+  # the optional phone features first: taking the hook plugin out of Claude's settings needs a working `claude`
+  if ! cct_phone_off; then
+    cct_warn "could not remove the plugin $CCT_PLUGIN from Claude's settings (it does nothing without this project); remove it with: claude plugin uninstall $CCT_PLUGIN"
+  fi
+  if cct_termux_properties && cct_keys_present "$REPLY"; then
+    if cct_keys_strip "$REPLY"; then
+      cct_say "removed the extra keys from $REPLY"
+      cct_reload_termux || true
+    fi
+  fi
+  ! cct_dns_restore || cct_say "restored the previous $CCT_PREFIX/etc/resolv.conf"
 
   # launcher stubs: only ours; put back what the installer moved aside
   for f in "$CCT_PREFIX/bin/claude" "$HOME/.local/bin/claude"; do

@@ -23,6 +23,7 @@ payload=(
   launcher:src/libexec/launcher
   adopt:src/libexec/adopt
   set-interp:src/libexec/set-interp
+  phone-hook:src/libexec/phone-hook
   common.sh:src/libexec/common.sh
   claude-termux:src/bin/claude-termux
 )
